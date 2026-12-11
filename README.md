@@ -163,6 +163,22 @@ and only garbage-collected once no live path references them, so every
 non-deleted file is recoverable. Older versions of files stay recoverable by
 hash from the `changes` and `overwrites` tables until compaction prunes them.
 
+## Docker
+
+A `Dockerfile` ships a static (CGO-free) hub image. Build and run:
+
+```sh
+docker build -t hubsync .
+docker run -d --name hubsync -p 8384:8384 \
+  -v ./hub.yaml:/etc/hubsync/hub.yaml:ro \
+  -v hubsync-data:/data \
+  hubsync
+```
+
+In the containerized config use `listen: ":8384"` and `dataDir: /data` (the
+`hubsync-data` volume then holds `hub.db` and `blobs/` durably across
+restarts).
+
 ## Tests
 
 ```sh
