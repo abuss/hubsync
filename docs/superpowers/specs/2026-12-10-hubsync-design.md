@@ -17,6 +17,9 @@ truth. Conflicts are resolved **server-authoritatively with last-writer-wins**
 - **Deletes propagate** to all clients; hub keeps tombstones so stale clients don't resurrect files.
 - Conflicts: server-authoritative LWW; overwrites are logged and visible in the web UI.
 - **Excludes** (files/dirs) configured per client in its config file.
+- **Multiple folders per client**: hub defines named folders; clients discover them
+  (`GET /v1/folders`) and map any subset to arbitrary local paths. Local layout is
+  per-client; the hub namespace (`<folder>/<rel-path>`) is canonical.
 - **Resync triggered on connection**: client syncs immediately on start/reconnect;
   remote trigger from the web UI lands instantly.
 - **Event-driven, no periodic polling** (clients may be on remote/metered networks):
@@ -101,9 +104,16 @@ CREATE TABLE head (
 CREATE TABLE clients (
   id         TEXT PRIMARY KEY,
   token_hash TEXT NOT NULL,
-  cursor_seq INTEGER NOT NULL DEFAULT 0,
   state      TEXT NOT NULL DEFAULT 'active',  -- active | paused
   last_seen  INTEGER
+);
+
+-- Per-client, per-folder watermark (a client may sync several hub folders)
+CREATE TABLE client_folders (
+  client_id  TEXT NOT NULL,
+  folder     TEXT NOT NULL,
+  cursor_seq INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (client_id, folder)
 );
 ```
 
@@ -123,8 +133,9 @@ Trigger: when `changes` row count exceeds threshold (default 10,000), or on dema
 
 ### 4.1 Sync loop (event-driven, no periodic polling)
 
-1. **Startup**: full scan of configured folder → build diff vs. index → push →
-   pull ops since cursor → apply → then enter subscribe mode.
+1. **Startup**: for each configured `sync` mapping (hub folder ↔ local path):
+   full scan → build diff vs. index → push → pull ops since that folder's cursor →
+   apply. Then enter subscribe mode covering all mapped folders.
 2. **Watch**: fsnotify on the folder. Events are lossy, so they only *trigger* work;
    correctness comes from the periodic safety-net rescan (default every 10 min) and
    from reconnect resync.
@@ -164,8 +175,10 @@ Trigger: when `changes` row count exceeds threshold (default 10,000), or on dema
 - One JSON file `hubsync.index` in the client's data dir:
 
 ```json
-{ "cursor": 10987,
-  "files": { "rel/path": {"size": 123, "mtime": 1717200000, "hash": "sha256:..."} } }
+{ "folders": {
+    "projects": { "cursor": 10987,
+                  "files": { "rel/path": {"size": 123, "mtime": 1717200000, "hash": "sha256:..."} } },
+    "docs":     { "cursor": 42, "files": { } } } }
 ```
 
 - ~100–150 bytes per file; 10k files ≈ 1.5 MB. No database, no WAL.
@@ -189,6 +202,9 @@ Upload content (whole file; request body). Hub verifies the hash matches the URL
 and stores atomically (tmp → rename). → `201` or `409` (hash mismatch — client bug).
 
 ### 5.3 `POST /v1/sync`
+
+One call **per folder mapping**, each carrying that folder's cursor. Hub paths in
+the payload are `<folder>/<rel-path>`.
 
 ```json
 { "clientId": "laptop-a",
@@ -227,17 +243,28 @@ Server behavior (single SQLite transaction):
   (log compacted past it) — client must do a full manifest comparison instead of replay.
 - Ops window is capped (default 5,000); if exceeded, `rescanRequired: true`.
 
-### 5.4 `GET /v1/subscribe?cursor=N`
+### 5.4 `GET /v1/subscribe`
 
-Long-poll. Hub holds the request up to ~60s; returns as soon as ops exist for the
-client's folder(s) or a command is pending for it. Response shape identical to
-`POST /v1/sync`'s (minus `rejected`). Client re-opens with the new cursor.
+Long-poll covering **all** the client's mapped folders:
+`GET /v1/subscribe?folders=projects:10432,docs:55` (folder:cursor pairs).
+Hub holds the request up to ~60s; returns as soon as ops exist for any of those
+folders or a command is pending for the client. Response contains per-folder op
+lists (shape of `POST /v1/sync`'s, minus `rejected`). Client applies, checkpoints,
+re-opens with new cursors.
 
-### 5.5 `GET /v1/manifest` (client token)
+### 5.5 `GET /v1/folders` (client token)
 
-Returns the hub `head` listing (path, hash, size, mode, deleted) scoped to the
-calling client's folder. Used for full-rescan comparison when `rescanRequired`
-is true, and at startup for a brand-new client (empty index → pull everything).
+Discovery: lists the hub folders available to the client
+(`[{"folder": "projects", "entries": 1234, "lastSeq": 11005}, ...]`).
+The client config decides which of these to sync and where locally.
+
+### 5.6 `GET /v1/manifest?folder=<name>` (client token)
+
+Returns the hub `head` listing (path, hash, size, mode, deleted) for one folder.
+Used for full-rescan comparison when `rescanRequired` is true, and at startup for
+a brand-new folder mapping (empty index → pull everything).
+
+### 5.7 Admin endpoints (dashboard/admin token)
 
 ### 5.6 Admin endpoints (dashboard/admin token)
 
@@ -281,29 +308,35 @@ Admin subcommands are thin HTTP clients of the admin API.
 listen: ":8384"
 dataDir: "./data"
 adminToken: "..."            # bearer token for web UI + admin CLI
+folders:                     # named hub folders (the canonical namespace)
+  projects: "/srv/hubsync/projects"
+  docs: "/srv/hubsync/docs"
 compaction:
   thresholdRows: 10000
   retentionDays: 30
 clients:
   - id: laptop-a
     token: "..."
-    folder: /projects         # hub-side root for this client
   - id: desktop-b
     token: "..."
-    folder: /projects
 tls:                          # optional; else run behind reverse proxy
   cert: ""
   key: ""
 ```
 
-`client.yaml`:
+`client.yaml` — a client syncs any number of hub folders, each mapped to an
+arbitrary local path (local layout is the client's choice; the hub never sees it):
 
 ```yaml
 hub: "https://hub.example.com"   # or http:// for LAN
 clientId: laptop-a
 token: "..."
-folder: "/home/user/projects"   # local root synced to the client's hub folder
-exclude:
+sync:
+  - folder: projects             # hub folder name (discoverable via GET /v1/folders)
+    localPath: "/home/user/work/code"
+  - folder: docs
+    localPath: "/home/user/documents"
+exclude:                         # applied per synced folder
   - "*.log"
   - "node_modules/"
   - ".git/"
@@ -315,6 +348,18 @@ poll:
 dataDir: "~/.local/state/hubsync"
 ```
 
+### Path rules
+
+- Hub namespace is canonical: every path is `<folder>/<rel-path>` (e.g.
+  `projects/api/main.go`). `head`/`changes` store this prefixed path; blob store
+  is folder-agnostic.
+- **Local roots are free per client.** Two clients may sync the same hub folder
+  to completely different local paths. The hub only ever deals in hub-relative paths.
+- **Guard:** within one client, two `sync` entries must not have overlapping
+  `localPath` trees (rejected at startup) — otherwise one folder's deletes would
+  clobber the other's files locally.
+- Excludes match against the hub-relative path (after stripping the folder prefix).
+
 ## 9. Error handling & guarantees
 
 - **Hub crash mid-apply**: SQLite transaction rolls back; client retries; hash-verified
@@ -322,7 +367,7 @@ dataDir: "~/.local/state/hubsync"
 - **Client crash mid-sync**: index (cursor+files) not renamed into place → next run
   redoes the batch safely.
 - **Stale client** (cursor behind compaction): `rescanRequired` → full manifest
-  comparison via `GET /v1/manifest` (§5.5) scoped to the client's token.
+  comparison via `GET /v1/manifest?folder=<name>` (§5.6) scoped to the client's token.
 - **Delete races**: `expectedHash` compare-and-delete rejects stale deletes.
 - **Lossy watcher events**: covered by periodic rescan + reconnect resync.
 - **Guarantees offered**: total order of changes (server seq); eventual convergence;
