@@ -20,6 +20,11 @@ import (
 type Scanner struct {
 	Ex *Exclude
 
+	// OnAddChunk, if set, receives full add batches during the walk so the
+	// caller can upload and commit content while hashing continues; flushed
+	// batches are not returned by Scan, only the remainder.
+	OnAddChunk func([]protocol.FileOp) error
+
 	guardSkipped []string
 }
 
@@ -134,6 +139,12 @@ func (sc *Scanner) Scan(root string, st *FolderState) (adds, mods []protocol.Fil
 		switch {
 		case !hadPrev:
 			adds = append(adds, protocol.FileOp{Path: rel, Hash: entry.Hash, Size: entry.Size, Mode: mode})
+			if sc.OnAddChunk != nil && len(adds) >= pushChunk {
+				if err := sc.OnAddChunk(adds); err != nil {
+					return err
+				}
+				adds = nil
+			}
 		case prev.Hash != entry.Hash:
 			mods = append(mods, protocol.FileOp{Path: rel, Hash: entry.Hash, Size: entry.Size, Mode: mode, BaseHash: prev.Hash})
 		}

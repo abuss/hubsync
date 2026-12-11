@@ -212,7 +212,16 @@ func (c *Client) SyncFolder(ctx context.Context, entry config.SyncEntry) error {
 	st.Cursor = resp.ServerSeq
 
 	// Phase 2: push the local diff (index now reflects pulled state).
+	// Adds stream: each full batch is uploaded and committed while the walk
+	// still hashes, so multi-hour initial pushes show progress immediately.
+	c.scanner.OnAddChunk = func(chunk []protocol.FileOp) error {
+		if err := c.uploadMissing(ctx, entry, chunk); err != nil {
+			return err
+		}
+		return c.sendSync(ctx, entry, st, chunk, nil, nil)
+	}
 	adds, mods, dels, err := c.scanner.Scan(entry.LocalPath, st)
+	c.scanner.OnAddChunk = nil
 	if err != nil {
 		return err
 	}
@@ -235,36 +244,6 @@ const pushChunk = 1000
 // restarts (already-committed chunks need no rework) and keep the other
 // clients pulling immediately instead of waiting for one monolithic request.
 func (c *Client) pushDiff(ctx context.Context, entry config.SyncEntry, st *FolderState, adds, mods []protocol.FileOp, dels []protocol.DelOp) error {
-	send := func(a []protocol.FileOp, m []protocol.FileOp, d []protocol.DelOp) error {
-		resp, err := c.http.Sync(ctx, protocol.SyncRequest{
-			ClientID: c.cfg.ClientID, Folder: entry.Folder, CursorSeq: st.Cursor,
-			Adds: a, Mods: m, Dels: d,
-		})
-		if err != nil {
-			return err
-		}
-		for _, r := range resp.Rejected {
-			log.Printf("hubsync: %s rejected: %s", r.Path, r.Reason)
-		}
-		for _, op := range resp.Ops {
-			if !strings.HasPrefix(op.Path, entry.Folder+"/") {
-				continue
-			}
-			if err := c.applyOneOp(ctx, entry, st, op); err != nil {
-				log.Printf("hubsync: apply %s: %v", op.Path, err)
-			}
-		}
-		st.Cursor = resp.ServerSeq
-		if err := c.index.Save(c.indexPath); err != nil {
-			return err
-		}
-		if resp.RescanRequired || len(resp.Rejected) > 0 {
-			// Rejected ops (e.g. compare-and-delete misses) mean local and hub
-			// diverged; a manifest pass reconciles everything for this folder.
-			return c.rescanFolder(ctx, entry, st)
-		}
-		return nil
-	}
 	// Interleave per chunk: upload that chunk's content, commit it, move on.
 	// A huge initial push therefore starts landing (and stays resumable)
 	// after the first thousand files, not after the whole tree uploaded.
@@ -273,7 +252,7 @@ func (c *Client) pushDiff(ctx context.Context, entry config.SyncEntry, st *Folde
 		if err := c.uploadMissing(ctx, entry, chunk); err != nil {
 			return err
 		}
-		if err := send(chunk, nil, nil); err != nil {
+		if err := c.sendSync(ctx, entry, st, chunk, nil, nil); err != nil {
 			return err
 		}
 	}
@@ -282,14 +261,46 @@ func (c *Client) pushDiff(ctx context.Context, entry config.SyncEntry, st *Folde
 		if err := c.uploadMissing(ctx, entry, chunk); err != nil {
 			return err
 		}
-		if err := send(nil, chunk, nil); err != nil {
+		if err := c.sendSync(ctx, entry, st, nil, chunk, nil); err != nil {
 			return err
 		}
 	}
 	for i := 0; i < len(dels); i += pushChunk {
-		if err := send(nil, nil, dels[i:min(i+pushChunk, len(dels))]); err != nil {
+		if err := c.sendSync(ctx, entry, st, nil, nil, dels[i:min(i+pushChunk, len(dels))]); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// sendSync commits one ops batch and folds the hub's reply into st.
+func (c *Client) sendSync(ctx context.Context, entry config.SyncEntry, st *FolderState, a []protocol.FileOp, m []protocol.FileOp, d []protocol.DelOp) error {
+	resp, err := c.http.Sync(ctx, protocol.SyncRequest{
+		ClientID: c.cfg.ClientID, Folder: entry.Folder, CursorSeq: st.Cursor,
+		Adds: a, Mods: m, Dels: d,
+	})
+	if err != nil {
+		return err
+	}
+	for _, r := range resp.Rejected {
+		log.Printf("hubsync: %s rejected: %s", r.Path, r.Reason)
+	}
+	for _, op := range resp.Ops {
+		if !strings.HasPrefix(op.Path, entry.Folder+"/") {
+			continue
+		}
+		if err := c.applyOneOp(ctx, entry, st, op); err != nil {
+			log.Printf("hubsync: apply %s: %v", op.Path, err)
+		}
+	}
+	st.Cursor = resp.ServerSeq
+	if err := c.index.Save(c.indexPath); err != nil {
+		return err
+	}
+	if resp.RescanRequired || len(resp.Rejected) > 0 {
+		// Rejected ops (e.g. compare-and-delete misses) mean local and hub
+		// diverged; a manifest pass reconciles everything for this folder.
+		return c.rescanFolder(ctx, entry, st)
 	}
 	return nil
 }

@@ -513,3 +513,46 @@ func TestClientPushCommitsIncrementallyOnMidTreeFailure(t *testing.T) {
 		t.Fatalf("manifest rows = %d, want first 1000 committed", len(rows))
 	}
 }
+
+// Adds must be uploaded and committed WHILE the scan is still walking, so a
+// huge initial push shows progress (and stays resumable) from the very start.
+func TestScanStreamsAddsBeforeScanEnds(t *testing.T) {
+	h, _ := testHubHandler(t)
+	puts, syncs := 0, 0
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/blobs/"):
+			puts++
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sync":
+			syncs++
+			if syncs > 1 { // let the phase-1 pull through; push commits fail
+				http.Error(w, "nope", http.StatusInternalServerError)
+				return
+			}
+		}
+		h.ServeHTTP(w, r)
+	})
+	srv := httptest.NewServer(wrapped)
+	t.Cleanup(srv.Close)
+	c, local := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	old := time.Now().Add(-time.Hour)
+	const n = 2500
+	for i := range n {
+		p := filepath.Join(local, fmt.Sprintf("f%05d.txt", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("content-%d", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		os.Chtimes(p, old, old)
+	}
+	if err := c.SyncFolder(context.Background(), c.cfg.Sync[0]); err == nil {
+		t.Fatal("expected sync failure")
+	}
+	// The failed first sync must have happened after only ONE uploaded chunk,
+	// i.e. streaming: not after all 2500 blobs went up.
+	if puts != pushChunk {
+		t.Fatalf("blob puts before first sync failure = %d, want %d", puts, pushChunk)
+	}
+	if syncs != 2 { // phase-1 pull + the first streamed push chunk
+		t.Fatalf("sync requests = %d, want 2", syncs)
+	}
+}

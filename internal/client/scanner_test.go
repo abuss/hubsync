@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"hubsync/internal/protocol"
 )
 
 // backdate moves a file's mtime into the past so the in-progress guard
@@ -198,5 +200,38 @@ func TestScanTempSuffixesSkipped(t *testing.T) {
 	}
 	if len(adds)+len(mods)+len(dels) != 0 {
 		t.Errorf("temp-suffixed files produced ops: %d/%d/%d", len(adds), len(mods), len(dels))
+	}
+}
+
+// OnAddChunk must fire during the walk with full batches; only the
+// unflushed remainder is returned.
+func TestScannerAddChunkCallback(t *testing.T) {
+	root := t.TempDir()
+	old := time.Now().Add(-time.Hour)
+	for i := range pushChunk + 3 {
+		p := filepath.Join(root, fmt.Sprintf("f%05d.txt", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("c%d", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		os.Chtimes(p, old, old)
+	}
+	var sc Scanner
+	flushed := 0
+	sc.OnAddChunk = func(chunk []protocol.FileOp) error {
+		if len(chunk) != pushChunk {
+			t.Errorf("callback chunk = %d, want %d", len(chunk), pushChunk)
+		}
+		flushed += len(chunk)
+		return nil
+	}
+	adds, _, _, err := sc.Scan(root, &FolderState{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flushed != pushChunk {
+		t.Fatalf("flushed during walk = %d, want %d", flushed, pushChunk)
+	}
+	if len(adds) != 3 {
+		t.Fatalf("returned adds = %d, want remainder 3", len(adds))
 	}
 }
