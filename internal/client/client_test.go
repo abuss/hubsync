@@ -556,3 +556,41 @@ func TestScanStreamsAddsBeforeScanEnds(t *testing.T) {
 		t.Fatalf("sync requests = %d, want 2", syncs)
 	}
 }
+
+// A hub row whose blob vanished (hub data loss) must be skipped with a log,
+// not abort the pull for every other file in the folder.
+func TestPullSkipsMissingBlob(t *testing.T) {
+	srv, e := newTestHub(t)
+	c1, local1 := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	old := time.Now().Add(-time.Hour)
+	for _, f := range []string{"a.txt", "b.txt"} {
+		if err := os.WriteFile(filepath.Join(local1, f), []byte("content-"+f), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		os.Chtimes(filepath.Join(local1, f), old, old)
+	}
+	if err := c1.SyncFolder(context.Background(), c1.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := c1.http.Manifest(context.Background(), "proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Path == "proj/a.txt" {
+			if err := e.Blobs.Delete(r.Hash); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	c2, local2 := setupClient(t, srv.URL, "c2", "tok2", "proj")
+	if err := c2.SyncFolder(context.Background(), c2.cfg.Sync[0]); err != nil {
+		t.Fatalf("pull aborted on missing blob: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(local2, "b.txt")); err != nil {
+		t.Errorf("b.txt not pulled: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(local2, "a.txt")); !os.IsNotExist(err) {
+		t.Errorf("a.txt should have been skipped, err = %v", err)
+	}
+}

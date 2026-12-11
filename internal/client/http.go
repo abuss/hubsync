@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -94,11 +95,19 @@ func (h *HTTPClient) PutBlob(ctx context.Context, hash string, r io.Reader) erro
 	return nil
 }
 
+// ErrBlobGone signals a hub row whose blob the hub no longer stores (hub
+// data loss). Pull passes skip such ops instead of aborting the folder.
+var ErrBlobGone = errors.New("blob missing on hub")
+
 // GetBlob opens the hub's copy of a blob; caller must Close.
 func (h *HTTPClient) GetBlob(ctx context.Context, hash string) (io.ReadCloser, error) {
 	resp, err := h.do(ctx, "GET", "/v1/blobs/"+hash, nil)
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		resp.Body.Close()
+		return nil, fmt.Errorf("%w: %s", ErrBlobGone, hash)
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()

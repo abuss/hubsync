@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -460,6 +461,10 @@ func (c *Client) rescanFolder(ctx context.Context, entry config.SyncEntry, st *F
 		}
 		target := filepath.Join(entry.LocalPath, filepath.FromSlash(rel))
 		if err := c.writeBlob(ctx, r.Hash, r.Size, target); err != nil {
+			if errors.Is(err, ErrBlobGone) {
+				log.Printf("hubsync: %s: hub lost the blob, skipping", r.Path)
+				continue
+			}
 			return err
 		}
 		st.Files[rel] = FileEntry{Size: r.Size, MTime: statMTime(target), Hash: r.Hash}
