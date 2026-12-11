@@ -130,7 +130,9 @@ func LoadClient(path string) (*ClientConfig, error) {
 	}
 	seenFolder := map[string]bool{}
 	var seenPath []string
-	for _, e := range cfg.Sync {
+	for i := range cfg.Sync {
+		e := &cfg.Sync[i]
+		e.LocalPath = ExpandHome(e.LocalPath)
 		if e.Folder == "" || e.LocalPath == "" {
 			return nil, fmt.Errorf("client config: sync entries need both folder and localPath")
 		}

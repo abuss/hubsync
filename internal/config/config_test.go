@@ -60,6 +60,28 @@ exclude:
 	}
 }
 
+func TestLoadClientExpandsHome(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip(err)
+	}
+	p := writeTemp(t, `
+hub: http://localhost:8384
+clientId: laptop-a
+token: secret
+sync:
+  - folder: proj
+    localPath: ~/work/proj
+`)
+	cfg, err := LoadClient(p)
+	if err != nil {
+		t.Fatalf("LoadClient: %v", err)
+	}
+	if cfg.Sync[0].LocalPath != filepath.Join(home, "work/proj") {
+		t.Errorf("LocalPath = %q, want %q", cfg.Sync[0].LocalPath, filepath.Join(home, "work/proj"))
+	}
+}
+
 func TestLoadClientOverlappingLocalPathsRejected(t *testing.T) {
 	p := writeTemp(t, `
 hub: http://h
