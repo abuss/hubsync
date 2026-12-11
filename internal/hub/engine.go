@@ -266,6 +266,11 @@ func (e *Engine) oldestSeq(folder string) (sql.NullInt64, error) {
 // the current server seq. Commands are consumed by the returned response.
 // ctx cancellation (client disconnect) aborts the wait.
 func (e *Engine) Subscribe(ctx context.Context, clientID string, cursors map[string]int64, timeout time.Duration) (*protocol.SyncResponse, error) {
+	// A subscribe connection is liveness evidence: idle clients (no sync
+	// entries yet, or paused) would otherwise never show as seen.
+	if _, err := e.DB.ExecContext(ctx, `UPDATE clients SET last_seen=? WHERE id=?`, time.Now().UnixMilli(), clientID); err != nil {
+		return nil, err
+	}
 	// Register before the first check: any commit after registration wakes us.
 	ch := make(chan struct{}, 1)
 	e.notifyMu.Lock()

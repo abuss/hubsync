@@ -332,12 +332,23 @@ func TestSubscribeWakesOnApply(t *testing.T) {
 
 func TestSubscribeTimeoutEmpty(t *testing.T) {
 	e := newTestEngine(t)
+	if _, err := e.DB.Exec(`INSERT INTO clients (id, token_hash, state) VALUES ('c1','x','active')`); err != nil {
+		t.Fatal(err)
+	}
 	resp, err := e.Subscribe(context.Background(), "c1", map[string]int64{"proj": 0}, 200*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(resp.Ops) != 0 || resp.RescanRequired {
 		t.Errorf("timeout response = %+v, want empty", resp)
+	}
+	// Subscribing is liveness: an idle client must still show as seen.
+	var seen int64
+	if err := e.DB.QueryRow(`SELECT last_seen FROM clients WHERE id='c1'`).Scan(&seen); err != nil {
+		t.Fatal(err)
+	}
+	if seen == 0 {
+		t.Error("Subscribe did not update last_seen")
 	}
 }
 
