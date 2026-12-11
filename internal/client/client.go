@@ -172,7 +172,9 @@ func (c *Client) handleCommands(ctx context.Context, cmds []protocol.Command) {
 	}
 }
 
-// SyncFolder pushes one folder's local diff and applies the hub's response.
+// SyncFolder pulls the hub's pending ops first, then pushes the local diff.
+// Pull-first matters for fresh clients: an empty index would otherwise make
+// the scanner emit deletes for every hub-known file before anything is pulled.
 func (c *Client) SyncFolder(ctx context.Context, entry config.SyncEntry) error {
 	if c.paused.Load() {
 		return nil
@@ -180,6 +182,33 @@ func (c *Client) SyncFolder(ctx context.Context, entry config.SyncEntry) error {
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
 	st := c.index.Folder(entry.Folder)
+
+	// Phase 1: pull. Empty diff → the hub only returns ops past our cursor.
+	resp, err := c.http.Sync(ctx, protocol.SyncRequest{
+		ClientID:  c.cfg.ClientID,
+		Folder:    entry.Folder,
+		CursorSeq: st.Cursor,
+	})
+	if err != nil {
+		return err
+	}
+	prefix := entry.Folder + "/"
+	for _, op := range resp.Ops {
+		if !strings.HasPrefix(op.Path, prefix) {
+			continue
+		}
+		if err := c.applyOneOp(ctx, entry, st, op); err != nil {
+			log.Printf("hubsync: apply %s: %v", op.Path, err)
+		}
+	}
+	if resp.RescanRequired {
+		if err := c.rescanFolder(ctx, entry, st); err != nil {
+			return err
+		}
+	}
+	st.Cursor = resp.ServerSeq
+
+	// Phase 2: push the local diff (index now reflects pulled state).
 	adds, mods, dels, err := c.scanner.Scan(entry.LocalPath, st)
 	if err != nil {
 		return err
@@ -192,47 +221,43 @@ func (c *Client) SyncFolder(ctx context.Context, entry config.SyncEntry) error {
 			}
 		})
 	}
-	for _, op := range adds {
+	for _, op := range append(append([]protocol.FileOp{}, adds...), mods...) {
 		if err := c.ensureBlob(ctx, entry, op); err != nil {
 			return err
 		}
 	}
-	for _, op := range mods {
-		if err := c.ensureBlob(ctx, entry, op); err != nil {
+	if len(adds) > 0 || len(mods) > 0 || len(dels) > 0 {
+		resp2, err := c.http.Sync(ctx, protocol.SyncRequest{
+			ClientID:  c.cfg.ClientID,
+			Folder:    entry.Folder,
+			CursorSeq: st.Cursor,
+			Adds:      adds,
+			Mods:      mods,
+			Dels:      dels,
+		})
+		if err != nil {
 			return err
 		}
-	}
-	resp, err := c.http.Sync(ctx, protocol.SyncRequest{
-		ClientID:  c.cfg.ClientID,
-		Folder:    entry.Folder,
-		CursorSeq: st.Cursor,
-		Adds:      adds,
-		Mods:      mods,
-		Dels:      dels,
-	})
-	if err != nil {
-		return err
-	}
-	for _, r := range resp.Rejected {
-		log.Printf("hubsync: %s rejected: %s", r.Path, r.Reason)
-	}
-	prefix := entry.Folder + "/"
-	for _, op := range resp.Ops {
-		if !strings.HasPrefix(op.Path, prefix) {
-			continue
+		for _, r := range resp2.Rejected {
+			log.Printf("hubsync: %s rejected: %s", r.Path, r.Reason)
 		}
-		if err := c.applyOneOp(ctx, entry, st, op); err != nil {
-			log.Printf("hubsync: apply %s: %v", op.Path, err)
+		for _, op := range resp2.Ops {
+			if !strings.HasPrefix(op.Path, prefix) {
+				continue
+			}
+			if err := c.applyOneOp(ctx, entry, st, op); err != nil {
+				log.Printf("hubsync: apply %s: %v", op.Path, err)
+			}
 		}
-	}
-	if resp.RescanRequired || len(resp.Rejected) > 0 {
-		// Rejected ops (e.g. compare-and-delete misses) mean local and hub
-		// diverged; a manifest pass reconciles everything for this folder.
-		if err := c.rescanFolder(ctx, entry, st); err != nil {
-			return err
+		if resp2.RescanRequired || len(resp2.Rejected) > 0 {
+			// Rejected ops (e.g. compare-and-delete misses) mean local and hub
+			// diverged; a manifest pass reconciles everything for this folder.
+			if err := c.rescanFolder(ctx, entry, st); err != nil {
+				return err
+			}
 		}
+		st.Cursor = resp2.ServerSeq
 	}
-	st.Cursor = resp.ServerSeq
 	return c.index.Save(c.indexPath)
 }
 
@@ -254,6 +279,8 @@ func (c *Client) ensureBlob(ctx context.Context, entry config.SyncEntry, op prot
 }
 
 // applyOneOp writes or deletes one hub op locally and updates the index entry.
+// A put is skipped when the local file differs from the index (a local edit
+// the push phase hasn't sent yet) — local wins until pushed, then LWW decides.
 func (c *Client) applyOneOp(ctx context.Context, entry config.SyncEntry, st *FolderState, op protocol.Op) error {
 	rel, ok := strings.CutPrefix(op.Path, entry.Folder+"/")
 	if !ok || rel == "" || rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "/") {
@@ -265,17 +292,33 @@ func (c *Client) applyOneOp(ctx context.Context, entry config.SyncEntry, st *Fol
 		if e, ok := st.Files[rel]; ok && e.Hash == op.Hash {
 			return nil // already have this exact content (self-echo)
 		}
+		if locallyModified(target, st.Files[rel]) {
+			return nil // unpushed local edit; the push phase sends it, LWW decides
+		}
 		if err := c.writeBlob(ctx, op.Hash, op.Size, target); err != nil {
 			return err
 		}
 		st.Files[rel] = FileEntry{Size: op.Size, MTime: statMTime(target), Hash: op.Hash}
 	case "del":
+		if locallyModified(target, st.Files[rel]) {
+			return nil // unpushed local edit survives until pushed
+		}
 		if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 		delete(st.Files, rel)
 	}
 	return nil
+}
+
+// locallyModified reports whether target exists and differs from its index
+// entry (size or mtime changed since the last sync).
+func locallyModified(target string, prev FileEntry) bool {
+	info, err := os.Stat(target)
+	if err != nil {
+		return false // gone; dels handle it
+	}
+	return info.Size() != prev.Size || info.ModTime().Unix() != prev.MTime
 }
 
 func statMTime(path string) int64 {

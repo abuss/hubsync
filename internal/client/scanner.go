@@ -94,7 +94,12 @@ func (sc *Scanner) Scan(root string, st *FolderState) (adds, mods []protocol.Fil
 		mtime := info.ModTime().Unix()
 		if mtime > cutoff {
 			sc.guardSkipped = append(sc.guardSkipped, rel)
-			return nil // in progress
+			// In-progress: unknown this pass. Keep any previous index entry so
+			// the del pass doesn't mistake "not seen yet" for "deleted".
+			if prev, ok := st.Files[rel]; ok {
+				seen[rel] = prev
+			}
+			return nil
 		}
 		entry := FileEntry{Size: info.Size(), MTime: mtime}
 		prev, hadPrev := st.Files[rel]

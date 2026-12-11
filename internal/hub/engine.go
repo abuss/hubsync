@@ -8,6 +8,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"hubsync/internal/blobstore"
@@ -21,11 +22,12 @@ type Engine struct {
 	DB         *DB
 	Blobs      *blobstore.Store
 	Compaction CompactConfig
-	notify     chan struct{}
+	notifyMu   sync.Mutex
+	notifySubs map[chan struct{}]bool // one per active Subscribe; wake broadcasts
 }
 
 func NewEngine(db *DB, blobs *blobstore.Store) *Engine {
-	return &Engine{DB: db, Blobs: blobs, notify: make(chan struct{}, 1)}
+	return &Engine{DB: db, Blobs: blobs, notifySubs: map[chan struct{}]bool{}}
 }
 
 func validFolder(name string) bool {
@@ -45,10 +47,16 @@ func validRelPath(p string) (string, bool) {
 	return c, true
 }
 
+// wake notifies every active subscriber. A single channel would only wake one
+// waiter per push, starving the rest until their hold timeout.
 func (e *Engine) wake() {
-	select {
-	case e.notify <- struct{}{}:
-	default:
+	e.notifyMu.Lock()
+	defer e.notifyMu.Unlock()
+	for ch := range e.notifySubs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -253,6 +261,17 @@ func (e *Engine) oldestSeq(folder string) (sql.NullInt64, error) {
 // the current server seq. Commands are consumed by the returned response.
 // ctx cancellation (client disconnect) aborts the wait.
 func (e *Engine) Subscribe(ctx context.Context, clientID string, cursors map[string]int64, timeout time.Duration) (*protocol.SyncResponse, error) {
+	// Register before the first check: any commit after registration wakes us.
+	ch := make(chan struct{}, 1)
+	e.notifyMu.Lock()
+	e.notifySubs[ch] = true
+	e.notifyMu.Unlock()
+	defer func() {
+		e.notifyMu.Lock()
+		delete(e.notifySubs, ch)
+		e.notifyMu.Unlock()
+	}()
+
 	deadline := time.Now().Add(timeout)
 	for {
 		resp, ready, err := e.subscribeCheck(clientID, cursors)
@@ -273,7 +292,7 @@ func (e *Engine) Subscribe(ctx context.Context, clientID string, cursors map[str
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-e.notify:
+		case <-ch:
 		case <-time.After(remaining):
 		}
 	}
