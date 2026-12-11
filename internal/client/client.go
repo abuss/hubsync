@@ -201,7 +201,10 @@ func (c *Client) SyncFolder(ctx context.Context, entry config.SyncEntry) error {
 			log.Printf("hubsync: apply %s: %v", op.Path, err)
 		}
 	}
-	if resp.RescanRequired {
+	if resp.RescanRequired || (st.Cursor == 0 && len(st.Files) > 0) {
+		// A zero cursor alongside a populated index means the index belongs to
+		// an earlier hub (fresh hub URL or wiped dataDir): reconcile the index
+		// against the manifest, not just the disk against the index.
 		if err := c.rescanFolder(ctx, entry, st); err != nil {
 			return err
 		}

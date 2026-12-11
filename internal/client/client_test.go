@@ -346,3 +346,38 @@ func TestClientRepublishesAfterHubWipe(t *testing.T) {
 	}
 	t.Fatalf("re-pushed file missing from wiped hub manifest: %v", rows)
 }
+
+// Same as above but the saved cursor is 0: neither side's staleness check
+// fires (0 is not ahead of an empty log), so the client itself must treat a
+// zero cursor with a populated index as a stale index.
+func TestStaleIndexZeroCursorRepublishes(t *testing.T) {
+	ctx := context.Background()
+	srv1, _ := newTestHub(t)
+	c1, local := setupClient(t, srv1.URL, "c1", "tok1", "proj")
+	write(t, local, "note.txt", "hello hub")
+	old := time.Now().Add(-time.Hour)
+	os.Chtimes(filepath.Join(local, "note.txt"), old, old)
+	if err := c1.SyncFolder(ctx, c1.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	c1.index.Folder("proj").Cursor = 0 // e.g. the failed first round against the fresh hub
+	if err := c1.index.Save(filepath.Join(c1.cfg.DataDir, "index.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	srv2, _ := newTestHub(t)
+	c2 := setupSavedClient(t, srv2.URL, "c1", "tok1", "proj", local, c1.cfg.DataDir)
+	if err := c2.SyncFolder(ctx, c2.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := c2.http.Manifest(ctx, "proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Path == "proj/note.txt" && !r.Deleted {
+			return
+		}
+	}
+	t.Fatalf("stale-index client never re-pushed to fresh hub: %v", rows)
+}
