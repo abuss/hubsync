@@ -1,0 +1,243 @@
+package hub
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"testing"
+
+	"hubsync/internal/blobstore"
+	"hubsync/internal/protocol"
+)
+
+func newTestEngine(t *testing.T) *Engine {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := OpenDB(filepath.Join(dir, "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	blobs, err := blobstore.New(filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewEngine(db, blobs)
+}
+
+func putBlob(t *testing.T, e *Engine, content string) string {
+	t.Helper()
+	h := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(content)))
+	if err := e.Blobs.Put(bytes.NewReader([]byte(content)), h); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func headOf(t *testing.T, e *Engine, path string) (HeadRow, bool) {
+	t.Helper()
+	var h HeadRow
+	var deleted int
+	err := e.DB.QueryRow(`SELECT path, seq, COALESCE(hash,''), COALESCE(size,0), COALESCE(mode,0), deleted FROM head WHERE path=?`, path).
+		Scan(&h.Path, &h.Seq, &h.Hash, &h.Size, &h.Mode, &deleted)
+	if err == sql.ErrNoRows {
+		return HeadRow{}, false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Deleted = deleted == 1
+	return h, true
+}
+
+func TestApplySyncAdd(t *testing.T) {
+	e := newTestEngine(t)
+	h := putBlob(t, e, "content-a")
+	resp, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "c1", Folder: "proj",
+		Adds: []protocol.FileOp{{Path: "a.txt", Hash: h, Size: 9, Mode: 0o644}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.ServerSeq != 1 {
+		t.Errorf("ServerSeq = %d, want 1", resp.ServerSeq)
+	}
+	if len(resp.Ops) != 1 || resp.Ops[0].Op != "put" || resp.Ops[0].Path != "proj/a.txt" {
+		t.Errorf("ops = %+v", resp.Ops)
+	}
+	head, ok := headOf(t, e, "proj/a.txt")
+	if !ok {
+		t.Fatal("head row missing")
+	}
+	if head.Hash != h || head.Size != 9 || head.Mode != 0o644 || head.Deleted {
+		t.Errorf("head = %+v", head)
+	}
+	var actor string
+	e.DB.QueryRow(`SELECT actor FROM changes WHERE seq=1`).Scan(&actor)
+	if actor != "c1" {
+		t.Errorf("actor = %q, want c1", actor)
+	}
+}
+
+func TestApplySyncPathTraversalRejected(t *testing.T) {
+	e := newTestEngine(t)
+	h := putBlob(t, e, "x")
+	_, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "c1", Folder: "proj",
+		Adds: []protocol.FileOp{{Path: "../evil", Hash: h, Size: 1}},
+	})
+	if err == nil {
+		t.Fatal("expected error for traversal path")
+	}
+	if _, ok := headOf(t, e, "proj/../evil"); ok {
+		t.Error("head row written for traversal path")
+	}
+	if _, ok := headOf(t, e, "evil"); ok {
+		t.Error("head row written outside folder")
+	}
+}
+
+func TestApplySyncOverwriteLogged(t *testing.T) {
+	e := newTestEngine(t)
+	h0 := putBlob(t, e, "version-0")
+	h1 := putBlob(t, e, "version-1")
+	h2 := putBlob(t, e, "version-2")
+	// x pushes v1 (base empty → fresh add).
+	if _, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "x", Folder: "proj",
+		Adds: []protocol.FileOp{{Path: "a.txt", Hash: h1, Size: 9}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// y still on v0 pushes v2: head (h1) != y's baseHash (h0) → conflict,
+	// y's op wins (later arrival) and the overwrite is logged.
+	resp, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "y", Folder: "proj",
+		Mods: []protocol.FileOp{{Path: "a.txt", Hash: h2, Size: 9, BaseHash: h0}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Rejected) != 0 {
+		t.Errorf("LWW overwrite must not be rejected: %+v", resp.Rejected)
+	}
+	var count int
+	var replaced string
+	e.DB.QueryRow(`SELECT COUNT(*), COALESCE(MAX(replaced_hash),'') FROM overwrites`).Scan(&count, &replaced)
+	if count != 1 {
+		t.Errorf("overwrites = %d, want 1", count)
+	}
+	if replaced != h1 {
+		t.Errorf("replaced_hash = %q, want %q", replaced, h1)
+	}
+	var actor string
+	e.DB.QueryRow(`SELECT actor FROM overwrites`).Scan(&actor)
+	if actor != "y" {
+		t.Errorf("overwrite actor = %q, want y", actor)
+	}
+	head, _ := headOf(t, e, "proj/a.txt")
+	if head.Hash != h2 {
+		t.Error("later arrival must win (LWW)")
+	}
+}
+
+func TestApplySyncDeleteCompareAndSwap(t *testing.T) {
+	e := newTestEngine(t)
+	h := putBlob(t, e, "del-me")
+	if _, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "c1", Folder: "proj",
+		Adds: []protocol.FileOp{{Path: "a.txt", Hash: h, Size: 6}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// wrong expected hash → rejected, head unchanged
+	resp, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "c1", Folder: "proj",
+		Dels: []protocol.DelOp{{Path: "a.txt", ExpectedHash: "sha256:wrong"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Rejected) != 1 {
+		t.Fatalf("rejected = %+v, want 1", resp.Rejected)
+	}
+	head, _ := headOf(t, e, "proj/a.txt")
+	if head.Deleted {
+		t.Error("head deleted despite hash mismatch")
+	}
+	// correct hash → tombstone
+	resp, err = e.ApplySync(protocol.SyncRequest{
+		ClientID: "c1", Folder: "proj",
+		Dels: []protocol.DelOp{{Path: "a.txt", ExpectedHash: h}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, _ = headOf(t, e, "proj/a.txt")
+	if !head.Deleted {
+		t.Error("head not deleted after matching delete")
+	}
+	var op string
+	var hash sql.NullString
+	e.DB.QueryRow(`SELECT op, hash FROM changes WHERE seq=?`, resp.ServerSeq).Scan(&op, &hash)
+	if op != "del" || hash.Valid {
+		t.Errorf("tombstone row = op:%q hash:%v", op, hash)
+	}
+}
+
+func TestApplySyncBlobMissingRejected(t *testing.T) {
+	e := newTestEngine(t)
+	fakeHash := "sha256:" + "0000000000000000000000000000000000000000000000000000000000000000"
+	resp, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "c1", Folder: "proj",
+		Adds: []protocol.FileOp{{Path: "ghost.txt", Hash: fakeHash, Size: 3}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Rejected) != 1 || resp.Rejected[0].Reason != "blob missing" {
+		t.Errorf("rejected = %+v", resp.Rejected)
+	}
+	if _, ok := headOf(t, e, "proj/ghost.txt"); ok {
+		t.Error("head row written for missing blob")
+	}
+}
+
+func TestApplySyncStaleCursorRescan(t *testing.T) {
+	e := newTestEngine(t)
+	tx := e.DB
+	for i := 0; i < 6000; i++ {
+		if _, err := tx.Exec(`INSERT INTO changes (op, path, hash, size, mode, actor, ts) VALUES ('put', 'proj/f.txt', 'sha256:x', 1, 0, 'c1', 1)`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp, err := e.ApplySync(protocol.SyncRequest{ClientID: "c1", Folder: "proj", CursorSeq: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.RescanRequired {
+		t.Error("RescanRequired = false with 6000 pending ops (> 5000 window)")
+	}
+	if len(resp.Ops) > 5000 {
+		t.Errorf("ops returned = %d, want <= 5000", len(resp.Ops))
+	}
+}
+
+func TestApplySyncClientFolderRegistered(t *testing.T) {
+	e := newTestEngine(t)
+	h := putBlob(t, e, "reg")
+	if _, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "c9", Folder: "proj",
+		Adds: []protocol.FileOp{{Path: "r.txt", Hash: h, Size: 3}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var cursor int64
+	err := e.DB.QueryRow(`SELECT cursor_seq FROM client_folders WHERE client_id='c9' AND folder='proj'`).Scan(&cursor)
+	if err != nil {
+		t.Errorf("client_folders row missing: %v", err)
+	}
+}

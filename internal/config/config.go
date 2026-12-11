@@ -57,8 +57,6 @@ type ClientConfig struct {
 	DataDir  string      `yaml:"dataDir"` // default "~/.local/state/hubsync"
 }
 
-
-
 // ExpandHome replaces a leading ~ with the user's home directory.
 func ExpandHome(p string) string {
 	if p == "~" || strings.HasPrefix(p, "~/") {
