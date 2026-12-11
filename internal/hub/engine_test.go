@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"hubsync/internal/blobstore"
 	"hubsync/internal/protocol"
@@ -239,5 +240,158 @@ func TestApplySyncClientFolderRegistered(t *testing.T) {
 	err := e.DB.QueryRow(`SELECT cursor_seq FROM client_folders WHERE client_id='c9' AND folder='proj'`).Scan(&cursor)
 	if err != nil {
 		t.Errorf("client_folders row missing: %v", err)
+	}
+}
+
+func TestOpsSince(t *testing.T) {
+	e := newTestEngine(t)
+	h := putBlob(t, e, "ops")
+	if _, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "c1", Folder: "proj",
+		Adds: []protocol.FileOp{
+			{Path: "a.txt", Hash: h, Size: 3},
+			{Path: "b.txt", Hash: h, Size: 3},
+			{Path: "c.txt", Hash: h, Size: 3},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ops, _, rescan, err := e.OpsSince("proj", 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 3 || rescan {
+		t.Errorf("ops=%d rescan=%v, want 3 false", len(ops), rescan)
+	}
+	for i := 1; i < len(ops); i++ {
+		if ops[i].Seq <= ops[i-1].Seq {
+			t.Errorf("ops not seq-ordered: %+v", ops)
+		}
+	}
+	ops2, _, _, err := e.OpsSince("proj", 3, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops2) != 0 {
+		t.Errorf("ops since max cursor = %d, want 0", len(ops2))
+	}
+}
+
+func TestSubscribeWakesOnApply(t *testing.T) {
+	e := newTestEngine(t)
+	type result struct {
+		resp *protocol.SyncResponse
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		resp, err := e.Subscribe("c1", map[string]int64{"proj": 0}, 5*time.Second)
+		ch <- result{resp, err}
+	}()
+	time.Sleep(150 * time.Millisecond) // let the subscriber settle into its wait
+	h := putBlob(t, e, "wake-me")
+	if _, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "c1", Folder: "proj",
+		Adds: []protocol.FileOp{{Path: "w.txt", Hash: h, Size: 7}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		if len(r.resp.Ops) != 1 || r.resp.Ops[0].Path != "proj/w.txt" {
+			t.Errorf("ops = %+v, want 1 op for proj/w.txt", r.resp.Ops)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Subscribe did not wake on ApplySync")
+	}
+}
+
+func TestSubscribeTimeoutEmpty(t *testing.T) {
+	e := newTestEngine(t)
+	resp, err := e.Subscribe("c1", map[string]int64{"proj": 0}, 200*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Ops) != 0 || resp.RescanRequired {
+		t.Errorf("timeout response = %+v, want empty", resp)
+	}
+}
+
+func TestSubscribeCarriesCommand(t *testing.T) {
+	e := newTestEngine(t)
+	if err := e.IssueCommand("c1", "trigger_sync"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := e.Subscribe("c1", map[string]int64{"proj": 0}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Commands) != 1 || resp.Commands[0].Cmd != "trigger_sync" {
+		t.Errorf("commands = %+v, want trigger_sync", resp.Commands)
+	}
+	resp2, err := e.Subscribe("c1", map[string]int64{"proj": 0}, 150*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp2.Commands) != 0 {
+		t.Errorf("commands not consumed: %+v", resp2.Commands)
+	}
+	if err := e.IssueCommand("c1", "bogus"); err == nil {
+		t.Error("expected error for invalid command")
+	}
+}
+
+func TestManifestAndFolders(t *testing.T) {
+	e := newTestEngine(t)
+	h := putBlob(t, e, "mf")
+	if _, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "c1", Folder: "proj",
+		Adds: []protocol.FileOp{
+			{Path: "a.txt", Hash: h, Size: 2},
+			{Path: "sub/b.txt", Hash: h, Size: 2},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := e.Manifest("proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Errorf("manifest rows = %d, want 2", len(rows))
+	}
+	folders, err := e.Folders()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(folders) != 1 || folders[0].Folder != "proj" || folders[0].Entries != 2 || folders[0].LastSeq != 2 {
+		t.Errorf("folders = %+v, want proj entries=2 lastSeq=2", folders)
+	}
+}
+
+func TestClientsLag(t *testing.T) {
+	e := newTestEngine(t)
+	if _, err := e.DB.Exec(`INSERT INTO clients (id, token_hash) VALUES ('c1','x')`); err != nil {
+		t.Fatal(err)
+	}
+	h := putBlob(t, e, "lag")
+	if _, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "c1", Folder: "proj",
+		Adds: []protocol.FileOp{{Path: "l.txt", Hash: h, Size: 3}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clients, err := e.Clients()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(clients) != 1 || clients[0].ID != "c1" {
+		t.Fatalf("clients = %+v", clients)
+	}
+	if clients[0].Lag["proj"] != 1 {
+		t.Errorf("lag = %v, want proj:1", clients[0].Lag)
 	}
 }

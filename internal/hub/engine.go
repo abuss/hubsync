@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -172,31 +173,258 @@ func (e *Engine) ApplySync(req protocol.SyncRequest) (*protocol.SyncResponse, er
 
 // responseFor builds the ops-since-cursor part of a sync response.
 func (e *Engine) responseFor(req protocol.SyncRequest, rejected []protocol.Rejected) (*protocol.SyncResponse, error) {
-	prefix := req.Folder + "/"
+	ops, maxSeq, rescan, err := e.OpsSince(req.Folder, req.CursorSeq, opWindow)
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.SyncResponse{ServerSeq: maxSeq, Ops: ops, Rejected: rejected, RescanRequired: rescan}, nil
+}
+
+// FolderInfo summarizes one hub folder.
+type FolderInfo struct {
+	Folder  string
+	Entries int64 // non-deleted head rows
+	LastSeq int64
+}
+
+// ClientInfo is a row for the dashboard client list.
+type ClientInfo struct {
+	ID       string
+	State    string
+	LastSeen int64
+	Lag      map[string]int64 // per folder: serverMaxSeq - client cursor
+}
+
+// OpsSince returns up to limit+1 ops for a folder after cursor. If more than
+// limit exist, rescanRequired is set and ops are truncated to limit. Also
+// rescans when a nonzero cursor was compacted past (behind oldest retained seq).
+func (e *Engine) OpsSince(folder string, cursor int64, limit int) ([]protocol.Op, int64, bool, error) {
+	prefix := folder + "/"
 	rows, err := e.DB.Query(`SELECT seq, op, path, COALESCE(hash,''), COALESCE(size,0), COALESCE(mode,0)
 		FROM changes WHERE seq > ? AND substr(path,1,?)=? ORDER BY seq LIMIT ?`,
-		req.CursorSeq, len(prefix), prefix, opWindow+1)
+		cursor, len(prefix), prefix, limit+1)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer rows.Close()
+	var ops []protocol.Op
+	for rows.Next() {
+		var o protocol.Op
+		if err := rows.Scan(&o.Seq, &o.Op, &o.Path, &o.Hash, &o.Size, &o.Mode); err != nil {
+			return nil, 0, false, err
+		}
+		ops = append(ops, o)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	rescan := len(ops) > limit
+	if rescan {
+		ops = ops[:limit]
+	}
+	if !rescan && cursor > 0 {
+		oldest, err := e.oldestSeq(folder)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if oldest.Valid && cursor < oldest.Int64 {
+			rescan = true
+		}
+	}
+	var maxSeq int64
+	if err := e.DB.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM changes`).Scan(&maxSeq); err != nil {
+		return nil, 0, false, err
+	}
+	return ops, maxSeq, rescan, nil
+}
+
+// oldestSeq returns MIN(seq) of retained changes for a folder.
+func (e *Engine) oldestSeq(folder string) (sql.NullInt64, error) {
+	prefix := folder + "/"
+	var n sql.NullInt64
+	err := e.DB.QueryRow(`SELECT MIN(seq) FROM changes WHERE substr(path,1,?)=?`, len(prefix), prefix).Scan(&n)
+	return n, err
+}
+
+// Subscribe long-polls: returns as soon as any watched folder has ops past its
+// cursor or a command is pending; on timeout returns an empty response carrying
+// the current server seq. Commands are consumed by the returned response.
+func (e *Engine) Subscribe(clientID string, cursors map[string]int64, timeout time.Duration) (*protocol.SyncResponse, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		resp, ready, err := e.subscribeCheck(clientID, cursors)
+		if err != nil {
+			return nil, err
+		}
+		if ready {
+			return resp, nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			var maxSeq int64
+			if err := e.DB.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM changes`).Scan(&maxSeq); err != nil {
+				return nil, err
+			}
+			return &protocol.SyncResponse{ServerSeq: maxSeq}, nil
+		}
+		select {
+		case <-e.notify:
+		case <-time.After(remaining):
+		}
+	}
+}
+
+func (e *Engine) subscribeCheck(clientID string, cursors map[string]int64) (*protocol.SyncResponse, bool, error) {
+	var ops []protocol.Op
+	rescan := false
+	for folder, cursor := range cursors {
+		fops, _, rs, err := e.OpsSince(folder, cursor, opWindow)
+		if err != nil {
+			return nil, false, err
+		}
+		ops = append(ops, fops...)
+		if rs {
+			rescan = true
+		}
+	}
+	sort.Slice(ops, func(i, j int) bool { return ops[i].Seq < ops[j].Seq })
+	cmds := e.ConsumeCommands(clientID)
+	if len(ops) == 0 && len(cmds) == 0 {
+		return nil, false, nil
+	}
+	var maxSeq int64
+	if err := e.DB.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM changes`).Scan(&maxSeq); err != nil {
+		return nil, false, err
+	}
+	return &protocol.SyncResponse{ServerSeq: maxSeq, Ops: ops, Commands: cmds, RescanRequired: rescan}, true, nil
+}
+
+// Manifest returns all head rows for a folder, including deleted tombstones.
+func (e *Engine) Manifest(folder string) ([]HeadRow, error) {
+	prefix := folder + "/"
+	rows, err := e.DB.Query(`SELECT path, seq, COALESCE(hash,''), COALESCE(size,0), COALESCE(mode,0), deleted
+		FROM head WHERE substr(path,1,?)=? ORDER BY path`, len(prefix), prefix)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	resp := &protocol.SyncResponse{Rejected: rejected}
+	var out []HeadRow
 	for rows.Next() {
-		var o protocol.Op
-		if err := rows.Scan(&o.Seq, &o.Op, &o.Path, &o.Hash, &o.Size, &o.Mode); err != nil {
+		var h HeadRow
+		var deleted int
+		if err := rows.Scan(&h.Path, &h.Seq, &h.Hash, &h.Size, &h.Mode, &deleted); err != nil {
 			return nil, err
 		}
-		resp.Ops = append(resp.Ops, o)
+		h.Deleted = deleted == 1
+		out = append(out, h)
 	}
-	if err := rows.Err(); err != nil {
+	return out, rows.Err()
+}
+
+// Folders lists every folder present in head with entry count and last seq.
+func (e *Engine) Folders() ([]FolderInfo, error) {
+	rows, err := e.DB.Query(`SELECT substr(path, 1, instr(path,'/')-1) AS folder,
+		SUM(CASE WHEN deleted=0 THEN 1 ELSE 0 END), MAX(seq)
+		FROM head GROUP BY folder ORDER BY folder`)
+	if err != nil {
 		return nil, err
 	}
-	if len(resp.Ops) > opWindow {
-		resp.Ops = resp.Ops[:opWindow]
-		resp.RescanRequired = true
+	defer rows.Close()
+	var out []FolderInfo
+	for rows.Next() {
+		var f FolderInfo
+		if err := rows.Scan(&f.Folder, &f.Entries, &f.LastSeq); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
 	}
-	if err := e.DB.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM changes`).Scan(&resp.ServerSeq); err != nil {
+	return out, rows.Err()
+}
+
+// IssueCommand validates cmd and queues it for the client; pause/resume also
+// flip clients.state.
+func (e *Engine) IssueCommand(clientID, cmd string) error {
+	switch cmd {
+	case "trigger_sync", "pause", "resume":
+	default:
+		return fmt.Errorf("invalid command %q", cmd)
+	}
+	if clientID == "" {
+		return fmt.Errorf("invalid clientId")
+	}
+	if cmd == "pause" || cmd == "resume" {
+		state := "active"
+		if cmd == "pause" {
+			state = "paused"
+		}
+		if _, err := e.DB.Exec(`UPDATE clients SET state=? WHERE id=?`, state, clientID); err != nil {
+			return err
+		}
+	}
+	if _, err := e.DB.Exec(`INSERT INTO commands (client_id, cmd) VALUES (?,?)`, clientID, cmd); err != nil {
+		return err
+	}
+	e.wake()
+	return nil
+}
+
+// ConsumeCommands deletes and returns the client's pending commands.
+func (e *Engine) ConsumeCommands(clientID string) []protocol.Command {
+	rows, err := e.DB.Query(`SELECT id, cmd FROM commands WHERE client_id=? ORDER BY id`, clientID)
+	if err != nil {
+		return nil
+	}
+	var cmds []protocol.Command
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		var c protocol.Command
+		if err := rows.Scan(&id, &c.Cmd); err != nil {
+			continue
+		}
+		cmds = append(cmds, c)
+		ids = append(ids, id)
+	}
+	rows.Close()
+	for _, id := range ids {
+		e.DB.Exec(`DELETE FROM commands WHERE id=?`, id)
+	}
+	return cmds
+}
+
+// Clients lists registered clients with per-folder lag (serverMax - cursor).
+func (e *Engine) Clients() ([]ClientInfo, error) {
+	var serverMax int64
+	if err := e.DB.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM changes`).Scan(&serverMax); err != nil {
 		return nil, err
 	}
-	return resp, nil
+	rows, err := e.DB.Query(`SELECT id, state, COALESCE(last_seen,0) FROM clients ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ClientInfo
+	for rows.Next() {
+		var c ClientInfo
+		if err := rows.Scan(&c.ID, &c.State, &c.LastSeen); err != nil {
+			return nil, err
+		}
+		c.Lag = map[string]int64{}
+		frows, err := e.DB.Query(`SELECT folder, cursor_seq FROM client_folders WHERE client_id=?`, c.ID)
+		if err != nil {
+			return nil, err
+		}
+		for frows.Next() {
+			var folder string
+			var cursor int64
+			if err := frows.Scan(&folder, &cursor); err != nil {
+				frows.Close()
+				return nil, err
+			}
+			c.Lag[folder] = serverMax - cursor
+		}
+		frows.Close()
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
