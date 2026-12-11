@@ -2,6 +2,7 @@ package hub
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"fmt"
@@ -285,7 +286,7 @@ func TestSubscribeWakesOnApply(t *testing.T) {
 	}
 	ch := make(chan result, 1)
 	go func() {
-		resp, err := e.Subscribe("c1", map[string]int64{"proj": 0}, 5*time.Second)
+		resp, err := e.Subscribe(context.Background(), "c1", map[string]int64{"proj": 0}, 5*time.Second)
 		ch <- result{resp, err}
 	}()
 	time.Sleep(150 * time.Millisecond) // let the subscriber settle into its wait
@@ -311,7 +312,7 @@ func TestSubscribeWakesOnApply(t *testing.T) {
 
 func TestSubscribeTimeoutEmpty(t *testing.T) {
 	e := newTestEngine(t)
-	resp, err := e.Subscribe("c1", map[string]int64{"proj": 0}, 200*time.Millisecond)
+	resp, err := e.Subscribe(context.Background(), "c1", map[string]int64{"proj": 0}, 200*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,14 +326,14 @@ func TestSubscribeCarriesCommand(t *testing.T) {
 	if err := e.IssueCommand("c1", "trigger_sync"); err != nil {
 		t.Fatal(err)
 	}
-	resp, err := e.Subscribe("c1", map[string]int64{"proj": 0}, time.Second)
+	resp, err := e.Subscribe(context.Background(), "c1", map[string]int64{"proj": 0}, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(resp.Commands) != 1 || resp.Commands[0].Cmd != "trigger_sync" {
 		t.Errorf("commands = %+v, want trigger_sync", resp.Commands)
 	}
-	resp2, err := e.Subscribe("c1", map[string]int64{"proj": 0}, 150*time.Millisecond)
+	resp2, err := e.Subscribe(context.Background(), "c1", map[string]int64{"proj": 0}, 150*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}

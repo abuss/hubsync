@@ -1,0 +1,312 @@
+package client
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"hubsync/internal/blobstore"
+	"hubsync/internal/config"
+	"hubsync/internal/hub"
+	"hubsync/internal/protocol"
+)
+
+func newTestHub(t *testing.T) (*httptest.Server, *hub.Engine) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := hub.OpenDB(filepath.Join(dir, "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	blobs, err := blobstore.New(filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := hub.NewEngine(db, blobs)
+	cfg := hub.ServerConfig{
+		AdminToken: "admin",
+		Clients: map[string]string{
+			"c1": "tok1", "c2": "tok2", "cA": "tokA", "cB": "tokB",
+		},
+	}
+	srv := httptest.NewServer(hub.Handler(e, cfg))
+	t.Cleanup(srv.Close)
+	return srv, e
+}
+
+func setupClient(t *testing.T, hubURL, id, token, folder string) (*Client, string) {
+	t.Helper()
+	local := t.TempDir()
+	cfg := &config.ClientConfig{
+		Hub:      hubURL,
+		ClientID: id,
+		Token:    token,
+		Sync:     []config.SyncEntry{{Folder: folder, LocalPath: local}},
+		DataDir:  t.TempDir(),
+		Poll: config.PollConfig{
+			RescanInterval:   "10m",
+			SettleDebounce:   "200ms",
+			FallbackInterval: "5m",
+		},
+	}
+	index, err := LoadIndex(filepath.Join(cfg.DataDir, "index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(cfg, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, local
+}
+
+func putBlobToEngine(t *testing.T, e *hub.Engine, content string) string {
+	t.Helper()
+	h := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(content)))
+	if err := e.Blobs.Put(strings.NewReader(content), h); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func readLocal(t *testing.T, path string) (string, bool) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false
+		}
+		t.Fatal(err)
+	}
+	return string(data), true
+}
+
+func headDeleted(t *testing.T, e *hub.Engine, path string) bool {
+	t.Helper()
+	var deleted int
+	err := e.DB.QueryRow(`SELECT deleted FROM head WHERE path=?`, path).Scan(&deleted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return deleted == 1
+}
+
+func TestClientBootstrapPush(t *testing.T) {
+	srv, _ := newTestHub(t)
+	c, local := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	time.Sleep(400 * time.Millisecond) // bootstrap + subscribe active
+	write(t, local, "note.txt", "hello hub")
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		rows, err := c.http.Manifest(ctx, "proj")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rows {
+			if r.Path == "proj/note.txt" && !r.Deleted {
+				return // converged
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatal("file never reached the hub")
+}
+
+func TestClientPullsRemoteChange(t *testing.T) {
+	srv, e := newTestHub(t)
+	h := putBlobToEngine(t, e, "remote-content")
+	if _, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "seed", Folder: "proj",
+		Adds: []protocol.FileOp{{Path: "r.txt", Hash: h, Size: 14}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c, local := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, ok := readLocal(t, filepath.Join(local, "r.txt")); ok && got == "remote-content" {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatal("remote change never arrived locally")
+}
+
+func TestClientDeletePropagates(t *testing.T) {
+	srv, e := newTestHub(t)
+	ctx := context.Background()
+	cA, localA := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	write(t, localA, "a.txt", "gone-soon")
+	backdate(t, filepath.Join(localA, "a.txt"))
+	if err := cA.SyncFolder(ctx, cA.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	// sanity: file present on hub
+	var deleted int
+	e.DB.QueryRow(`SELECT deleted FROM head WHERE path='proj/a.txt'`).Scan(&deleted)
+	if deleted != 0 {
+		t.Fatal("setup failed: file not on hub")
+	}
+	// delete locally, push again
+	if err := os.Remove(filepath.Join(localA, "a.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := cA.SyncFolder(ctx, cA.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	if !headDeleted(t, e, "proj/a.txt") {
+		t.Fatal("delete did not propagate to hub head")
+	}
+	// fresh client pulls: must NOT receive the file
+	cB, localB := setupClient(t, srv.URL, "c2", "tok2", "proj")
+	if err := cB.SyncFolder(ctx, cB.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readLocal(t, filepath.Join(localB, "a.txt")); ok {
+		t.Error("fresh client received a deleted file")
+	}
+}
+
+func TestClientAppliesPauseResume(t *testing.T) {
+	srv, e := newTestHub(t)
+	c, local := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	time.Sleep(600 * time.Millisecond) // bootstrap + subscribe active
+	if err := e.IssueCommand("c1", "pause"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(600 * time.Millisecond) // let the client consume pause
+	write(t, local, "p.txt", "paused-content")
+	time.Sleep(2500 * time.Millisecond) // longer than settle+guard+recheck
+	rows, err := c.http.Manifest(ctx, "proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Path == "proj/p.txt" && !r.Deleted {
+			t.Fatal("client pushed while paused")
+		}
+	}
+	if err := e.IssueCommand("c1", "resume"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		rows, _ := c.http.Manifest(ctx, "proj")
+		for _, r := range rows {
+			if r.Path == "proj/p.txt" && !r.Deleted {
+				return // caught up after resume
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatal("client did not catch up after resume")
+}
+
+func TestClientRescanRequired(t *testing.T) {
+	srv, e := newTestHub(t)
+	h1 := putBlobToEngine(t, e, "v1")
+	h2 := putBlobToEngine(t, e, "v2-longer")
+	if _, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "seed", Folder: "proj",
+		Adds: []protocol.FileOp{{Path: "a.txt", Hash: h1, Size: 2}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "seed", Folder: "proj",
+		Mods: []protocol.FileOp{{Path: "a.txt", Hash: h2, Size: 9, BaseHash: h1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Compact(1, 0); err != nil { // seq 1 compacted away
+		t.Fatal(err)
+	}
+	// client parked at cursor 1 with empty file set — stale past compaction
+	local := t.TempDir()
+	cfg := &config.ClientConfig{
+		Hub: srv.URL, ClientID: "c1", Token: "tok1",
+		Sync:    []config.SyncEntry{{Folder: "proj", LocalPath: local}},
+		DataDir: t.TempDir(),
+		Poll:    config.PollConfig{RescanInterval: "10m", SettleDebounce: "200ms", FallbackInterval: "5m"},
+	}
+	index := &Index{Folders: map[string]*FolderState{
+		"proj": {Cursor: 1, Files: map[string]FileEntry{}},
+	}}
+	c, err := New(cfg, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SyncFolder(context.Background(), cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := readLocal(t, filepath.Join(local, "a.txt"))
+	if !ok || got != "v2-longer" {
+		t.Errorf("after rescan local = %q (exists=%v), want v2-longer", got, ok)
+	}
+	if index.Folder("proj").Cursor < 2 {
+		t.Errorf("cursor = %d, want >= 2", index.Folder("proj").Cursor)
+	}
+}
+
+func TestClientLWWAdoptsHubVersion(t *testing.T) {
+	srv, e := newTestHub(t)
+	ctx := context.Background()
+	cA, localA := setupClient(t, srv.URL, "cA", "tokA", "proj")
+	write(t, localA, "a.txt", "version-A1")
+	backdate(t, filepath.Join(localA, "a.txt"))
+	if err := cA.SyncFolder(ctx, cA.cfg.Sync[0]); err != nil { // push A1
+		t.Fatal(err)
+	}
+	cB, localB := setupClient(t, srv.URL, "cB", "tokB", "proj")
+	if err := cB.SyncFolder(ctx, cB.cfg.Sync[0]); err != nil { // pull A1
+		t.Fatal(err)
+	}
+	if got, _ := readLocal(t, filepath.Join(localB, "a.txt")); got != "version-A1" {
+		t.Fatalf("B setup failed: local = %q", got)
+	}
+	// divergent edits
+	write(t, localA, "a.txt", "version-A2")
+	write(t, localB, "a.txt", "version-B2")
+	old := time.Now().Add(-5 * time.Second)
+	os.Chtimes(filepath.Join(localA, "a.txt"), old, old)
+	os.Chtimes(filepath.Join(localB, "a.txt"), old, old)
+	if err := cA.SyncFolder(ctx, cA.cfg.Sync[0]); err != nil { // A2 lands first
+		t.Fatal(err)
+	}
+	if err := cB.SyncFolder(ctx, cB.cfg.Sync[0]); err != nil { // B2 arrives later → wins
+		t.Fatal(err)
+	}
+	// A pulls: must adopt the hub (B) version
+	if err := cA.SyncFolder(ctx, cA.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	gotA, _ := readLocal(t, filepath.Join(localA, "a.txt"))
+	gotB, _ := readLocal(t, filepath.Join(localB, "a.txt"))
+	if gotA != "version-B2" {
+		t.Errorf("loser A local = %q, want version-B2 (hub version)", gotA)
+	}
+	if gotB != "version-B2" {
+		t.Errorf("winner B local = %q, want version-B2", gotB)
+	}
+	var count int
+	e.DB.QueryRow(`SELECT COUNT(*) FROM overwrites`).Scan(&count)
+	if count != 1 {
+		t.Errorf("overwrites = %d, want 1", count)
+	}
+}

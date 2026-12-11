@@ -17,7 +17,13 @@ import (
 // builds the add/mod/del diff for one sync push.
 type Scanner struct {
 	Ex *Exclude
+
+	guardSkipped []string
 }
+
+// GuardSkipped returns the paths skipped by the in-progress guard on the last
+// Scan; callers schedule a re-check once the guard window has passed.
+func (sc *Scanner) GuardSkipped() []string { return sc.guardSkipped }
 
 // inProgressGuard skips files modified within the last second (spec §4.2):
 // half-written files are picked up by the next pass.
@@ -52,6 +58,7 @@ func hashFile(path string) (string, error) {
 // hash without re-reading. Symlinks and non-regular files are skipped.
 func (sc *Scanner) Scan(root string, st *FolderState) (adds, mods []protocol.FileOp, dels []protocol.DelOp, err error) {
 	seen := map[string]FileEntry{}
+	sc.guardSkipped = nil
 	cutoff := time.Now().Add(-inProgressGuard).Unix()
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -86,6 +93,7 @@ func (sc *Scanner) Scan(root string, st *FolderState) (adds, mods []protocol.Fil
 		}
 		mtime := info.ModTime().Unix()
 		if mtime > cutoff {
+			sc.guardSkipped = append(sc.guardSkipped, rel)
 			return nil // in progress
 		}
 		entry := FileEntry{Size: info.Size(), MTime: mtime}

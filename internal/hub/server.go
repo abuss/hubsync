@@ -171,8 +171,11 @@ func handleSubscribe(e *Engine) http.HandlerFunc {
 			cursors[folder] = cursor
 		}
 		clientID, _ := r.Context().Value(clientIDKey).(string)
-		resp, err := e.Subscribe(clientID, cursors, subscribeHold)
+		resp, err := e.Subscribe(r.Context(), clientID, cursors, subscribeHold)
 		if err != nil {
+			if r.Context().Err() != nil {
+				return // client went away; nothing to write
+			}
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}

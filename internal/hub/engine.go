@@ -251,7 +251,8 @@ func (e *Engine) oldestSeq(folder string) (sql.NullInt64, error) {
 // Subscribe long-polls: returns as soon as any watched folder has ops past its
 // cursor or a command is pending; on timeout returns an empty response carrying
 // the current server seq. Commands are consumed by the returned response.
-func (e *Engine) Subscribe(clientID string, cursors map[string]int64, timeout time.Duration) (*protocol.SyncResponse, error) {
+// ctx cancellation (client disconnect) aborts the wait.
+func (e *Engine) Subscribe(ctx context.Context, clientID string, cursors map[string]int64, timeout time.Duration) (*protocol.SyncResponse, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		resp, ready, err := e.subscribeCheck(clientID, cursors)
@@ -270,6 +271,8 @@ func (e *Engine) Subscribe(clientID string, cursors map[string]int64, timeout ti
 			return &protocol.SyncResponse{ServerSeq: maxSeq}, nil
 		}
 		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		case <-e.notify:
 		case <-time.After(remaining):
 		}
