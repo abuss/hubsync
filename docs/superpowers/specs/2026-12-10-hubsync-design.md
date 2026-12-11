@@ -17,9 +17,13 @@ truth. Conflicts are resolved **server-authoritatively with last-writer-wins**
 - **Deletes propagate** to all clients; hub keeps tombstones so stale clients don't resurrect files.
 - Conflicts: server-authoritative LWW; overwrites are logged and visible in the web UI.
 - **Excludes** (files/dirs) configured per client in its config file.
-- **Multiple folders per client**: hub defines named folders; clients discover them
-  (`GET /v1/folders`) and map any subset to arbitrary local paths. Local layout is
-  per-client; the hub namespace (`<folder>/<rel-path>`) is canonical.
+- **Multiple folders per client**: hub folders are named; clients map any subset
+  to arbitrary local paths. Local layout is per-client; the hub namespace
+  (`<folder>/<rel-path>`) is canonical.
+- **Bootstrap & join**: a folder need not pre-exist on the hub. The first client
+  to sync a folder name creates it implicitly on its first push (bootstrap).
+  Discovery (`GET /v1/folders`) exists for *joining* — a second client sees what
+  already exists and pulls it down.
 - **Resync triggered on connection**: client syncs immediately on start/reconnect;
   remote trigger from the web UI lands instantly.
 - **Event-driven, no periodic polling** (clients may be on remote/metered networks):
@@ -188,6 +192,20 @@ Trigger: when `changes` row count exceeds threshold (default 10,000), or on dema
 - Footprint trade-off: whole index loads into memory at startup; fine for
   personal-scale trees. Interface isolated so SQLite can replace it later if needed.
 
+### 4.5 Bootstrap & join
+
+- **Bootstrap (first client):** the client config declares `folder: <name>` +
+  `localPath`. The name may not exist on the hub — the first `POST /v1/sync` for
+  that folder creates it implicitly (folder appears in `head`/`changes` as ops
+  arrive). No discovery needed; the hub is empty by definition.
+- **Join (second+ clients):** `GET /v1/folders` lists existing folders (name,
+  entry count, last seq). Client picks one, maps it to a local path, starts with
+  an empty index → hub returns `rescanRequired`-style full pull (or the client
+  fetches `GET /v1/manifest?folder=<name>` and pulls everything below the cursor
+  origin). From then on it syncs normally.
+- Hub config *may* pre-declare folders, but it is not required — auto-creation on
+  first commit keeps the empty-hub start working with zero hub-side setup.
+
 ## 5. Protocol (JSON over HTTP)
 
 All client endpoints require `Authorization: Bearer <client-token>`.
@@ -217,8 +235,8 @@ the payload are `<folder>/<rel-path>`.
 
 Server behavior (single SQLite transaction):
 
-1. Validate tokens; reject ops on paths the client isn't allowed to write (v1: one
-   folder per client mapping; reject mismatched paths).
+1. Validate tokens; reject ops whose `<folder>/<rel-path>` doesn't match the
+   folder the call is for. Unknown folder names are auto-created on first commit (§4.5).
 2. Assign `seq` per op in arrival order; insert into `changes`; update `head`.
 3. **LWW + overwrite logging**: if a `mod`/`add` targets a path whose `head` hash
    differs from the client's `baseHash` (or the path was deleted server-side since
@@ -254,9 +272,10 @@ re-opens with new cursors.
 
 ### 5.5 `GET /v1/folders` (client token)
 
-Discovery: lists the hub folders available to the client
-(`[{"folder": "projects", "entries": 1234, "lastSeq": 11005}, ...]`).
-The client config decides which of these to sync and where locally.
+Discovery **for joining existing folders** (not needed for bootstrap — see §4.5).
+Lists folders that already have data on the hub:
+`[{"folder": "projects", "entries": 1234, "lastSeq": 11005}, ...]`.
+Empty list = nothing synced yet.
 
 ### 5.6 `GET /v1/manifest?folder=<name>` (client token)
 
@@ -308,8 +327,8 @@ Admin subcommands are thin HTTP clients of the admin API.
 listen: ":8384"
 dataDir: "./data"
 adminToken: "..."            # bearer token for web UI + admin CLI
-folders:                     # named hub folders (the canonical namespace)
-  projects: "/srv/hubsync/projects"
+folders:                     # optional pre-declaration; folders are also
+  projects: "/srv/hubsync/projects"   # auto-created on a client's first push
   docs: "/srv/hubsync/docs"
 compaction:
   thresholdRows: 10000
@@ -332,7 +351,8 @@ hub: "https://hub.example.com"   # or http:// for LAN
 clientId: laptop-a
 token: "..."
 sync:
-  - folder: projects             # hub folder name (discoverable via GET /v1/folders)
+  - folder: projects             # existing name (GET /v1/folders) or a new one —
+                                 # a new name is created on this client's first push
     localPath: "/home/user/work/code"
   - folder: docs
     localPath: "/home/user/documents"
