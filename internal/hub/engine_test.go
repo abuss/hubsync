@@ -278,6 +278,26 @@ func TestOpsSince(t *testing.T) {
 	}
 }
 
+func TestOpsSinceStaleCursorBeyondLog(t *testing.T) {
+	e := newTestEngine(t)
+	h := putBlob(t, e, "ops")
+	if _, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "c1", Folder: "proj",
+		Adds: []protocol.FileOp{{Path: "a.txt", Hash: h, Size: 3}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Hub log was reset/replaced: a client cursor ahead of every retained
+	// seq must trigger a rescan, not a silent skip.
+	ops, _, rescan, err := e.OpsSince("proj", 9, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 0 || !rescan {
+		t.Errorf("ops=%d rescan=%v, want 0 true", len(ops), rescan)
+	}
+}
+
 func TestSubscribeWakesOnApply(t *testing.T) {
 	e := newTestEngine(t)
 	type result struct {

@@ -245,6 +245,11 @@ func (e *Engine) OpsSince(folder string, cursor int64, limit int) ([]protocol.Op
 	if err := e.DB.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM changes`).Scan(&maxSeq); err != nil {
 		return nil, 0, false, err
 	}
+	// Cursor ahead of the whole log: the hub's history was reset/replaced
+	// under this client; a rescan is the only way back in sync.
+	if !rescan && cursor > maxSeq {
+		rescan = true
+	}
 	return ops, maxSeq, rescan, nil
 }
 
