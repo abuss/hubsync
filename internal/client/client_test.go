@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -17,7 +18,7 @@ import (
 	"hubsync/internal/protocol"
 )
 
-func newTestHub(t *testing.T) (*httptest.Server, *hub.Engine) {
+func testHubHandler(t *testing.T) (http.Handler, *hub.Engine) {
 	t.Helper()
 	dir := t.TempDir()
 	db, err := hub.OpenDB(filepath.Join(dir, "hub.db"))
@@ -36,7 +37,13 @@ func newTestHub(t *testing.T) (*httptest.Server, *hub.Engine) {
 			"c1": "tok1", "c2": "tok2", "cA": "tokA", "cB": "tokB",
 		},
 	}
-	srv := httptest.NewServer(hub.Handler(e, cfg))
+	return hub.Handler(e, cfg), e
+}
+
+func newTestHub(t *testing.T) (*httptest.Server, *hub.Engine) {
+	t.Helper()
+	h, e := testHubHandler(t)
+	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	return srv, e
 }
@@ -465,5 +472,44 @@ func TestUnreadableFileSkipped(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0].Path != "proj/ok.txt" {
 		t.Errorf("manifest = %v, want only ok.txt", rows)
+	}
+}
+
+// Interleaved upload+commit: if the blob upload of a later chunk fails
+// mid-tree, earlier chunks must already be committed on the hub.
+func TestClientPushCommitsIncrementallyOnMidTreeFailure(t *testing.T) {
+	h, _ := testHubHandler(t)
+	puts := 0
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/blobs/") {
+			puts++
+			if puts > 1200 {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+		}
+		h.ServeHTTP(w, r)
+	})
+	srv := httptest.NewServer(wrapped)
+	t.Cleanup(srv.Close)
+	c, local := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	old := time.Now().Add(-time.Hour)
+	const n = 1500
+	for i := range n {
+		p := filepath.Join(local, fmt.Sprintf("f%05d.txt", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("content-%d", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		os.Chtimes(p, old, old)
+	}
+	if err := c.SyncFolder(context.Background(), c.cfg.Sync[0]); err == nil {
+		t.Fatal("expected upload failure after 1200 blobs")
+	}
+	rows, err := c.http.Manifest(context.Background(), "proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1000 {
+		t.Fatalf("manifest rows = %d, want first 1000 committed", len(rows))
 	}
 }

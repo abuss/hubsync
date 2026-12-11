@@ -235,11 +235,6 @@ const pushChunk = 1000
 // restarts (already-committed chunks need no rework) and keep the other
 // clients pulling immediately instead of waiting for one monolithic request.
 func (c *Client) pushDiff(ctx context.Context, entry config.SyncEntry, st *FolderState, adds, mods []protocol.FileOp, dels []protocol.DelOp) error {
-	for _, ops := range [][]protocol.FileOp{adds, mods} {
-		if err := c.uploadMissing(ctx, entry, ops); err != nil {
-			return err
-		}
-	}
 	send := func(a []protocol.FileOp, m []protocol.FileOp, d []protocol.DelOp) error {
 		resp, err := c.http.Sync(ctx, protocol.SyncRequest{
 			ClientID: c.cfg.ClientID, Folder: entry.Folder, CursorSeq: st.Cursor,
@@ -270,13 +265,24 @@ func (c *Client) pushDiff(ctx context.Context, entry config.SyncEntry, st *Folde
 		}
 		return nil
 	}
+	// Interleave per chunk: upload that chunk's content, commit it, move on.
+	// A huge initial push therefore starts landing (and stays resumable)
+	// after the first thousand files, not after the whole tree uploaded.
 	for i := 0; i < len(adds); i += pushChunk {
-		if err := send(adds[i:min(i+pushChunk, len(adds))], nil, nil); err != nil {
+		chunk := adds[i:min(i+pushChunk, len(adds))]
+		if err := c.uploadMissing(ctx, entry, chunk); err != nil {
+			return err
+		}
+		if err := send(chunk, nil, nil); err != nil {
 			return err
 		}
 	}
 	for i := 0; i < len(mods); i += pushChunk {
-		if err := send(nil, mods[i:min(i+pushChunk, len(mods))], nil); err != nil {
+		chunk := mods[i:min(i+pushChunk, len(mods))]
+		if err := c.uploadMissing(ctx, entry, chunk); err != nil {
+			return err
+		}
+		if err := send(nil, chunk, nil); err != nil {
 			return err
 		}
 	}
