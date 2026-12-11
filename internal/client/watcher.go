@@ -18,6 +18,13 @@ import (
 // window and flush immediately (compile-storm case, spec §4.2).
 const floodLimit = 10000
 
+// watchBudget caps how many directories one folder watches. Watching is only
+// a latency optimization (the rescan ticker is the safety net), and huge
+// trees exhaust OS budgets: fsnotify's kqueue backend on macOS costs one fd
+// per watched dir, inotify caps total watches too. Past the cap (or when the
+// OS refuses) deeper changes are simply picked up by the next rescan.
+const watchBudget = 2000
+
 // watcher turns filesystem events into per-folder onFolder callbacks after
 // the settle debounce. fsnotify watches are per-directory, so subdirectories
 // created at runtime get watched as soon as they appear.
@@ -52,12 +59,21 @@ func newWatcher(entries []config.SyncEntry, settle time.Duration, onFolder func(
 }
 
 func (wt *watcher) addRecursive(root string) error {
+	added := 0
 	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil // one unreadable dir must not kill the walk
 		}
 		if d.IsDir() {
-			wt.w.Add(p) // watches on removed paths self-remove; ignore errors
+			if added >= watchBudget {
+				log.Printf("hubsync: watch %s: watch budget %d reached, deeper changes rely on the rescan interval", root, watchBudget)
+				return filepath.SkipAll
+			}
+			if err := wt.w.Add(p); err != nil {
+				log.Printf("hubsync: watch %s: %v; further dirs rely on the rescan interval", p, err)
+				return filepath.SkipAll
+			}
+			added++
 		}
 		return nil
 	})
