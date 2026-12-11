@@ -357,6 +357,10 @@ func (e *Engine) IssueCommand(clientID, cmd string) error {
 	if clientID == "" {
 		return fmt.Errorf("invalid clientId")
 	}
+	var exists int
+	if err := e.DB.QueryRow(`SELECT 1 FROM clients WHERE id=?`, clientID).Scan(&exists); err != nil {
+		return fmt.Errorf("unknown client %q", clientID)
+	}
 	if cmd == "pause" || cmd == "resume" {
 		state := "active"
 		if cmd == "pause" {

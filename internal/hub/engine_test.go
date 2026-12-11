@@ -323,6 +323,9 @@ func TestSubscribeTimeoutEmpty(t *testing.T) {
 
 func TestSubscribeCarriesCommand(t *testing.T) {
 	e := newTestEngine(t)
+	if _, err := e.DB.Exec(`INSERT INTO clients (id, token_hash) VALUES ('c1','x')`); err != nil {
+		t.Fatal(err)
+	}
 	if err := e.IssueCommand("c1", "trigger_sync"); err != nil {
 		t.Fatal(err)
 	}
