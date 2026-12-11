@@ -62,6 +62,7 @@ func Handler(e *Engine, cfg ServerConfig) http.Handler {
 
 	mux.HandleFunc("POST /v1/sync", clientAuth(handleSync(e)))
 	mux.HandleFunc("HEAD /v1/blobs/{hash}", clientAuth(handleBlobHead(e)))
+	mux.HandleFunc("POST /v1/blobs/has", clientAuth(handleBlobsHas(e)))
 	mux.HandleFunc("GET /v1/blobs/{hash}", clientAuth(handleBlobGet(e)))
 	mux.HandleFunc("PUT /v1/blobs/{hash}", clientAuth(handleBlobPut(e)))
 	mux.HandleFunc("GET /v1/subscribe", clientAuth(handleSubscribe(e)))
@@ -128,6 +129,23 @@ func handleBlobHead(e *Engine) http.HandlerFunc {
 			return
 		}
 		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func handleBlobsHas(e *Engine) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.BlobsHasRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "bad json")
+			return
+		}
+		missing := make([]string, 0, len(req.Hashes))
+		for _, h := range req.Hashes {
+			if !e.Blobs.Has(h) {
+				missing = append(missing, h)
+			}
+		}
+		writeJSON(w, http.StatusOK, protocol.BlobsHasResponse{Missing: missing})
 	}
 }
 

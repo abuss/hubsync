@@ -407,3 +407,29 @@ func TestClientNoSyncEntries(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 }
+
+// Initial pushes must commit in bounded chunks: more files than one chunk
+// must all reach the hub in a single SyncFolder pass.
+func TestClientChunkedInitialPush(t *testing.T) {
+	srv, _ := newTestHub(t)
+	c, local := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	old := time.Now().Add(-time.Hour)
+	const n = pushChunk + 500
+	for i := range n {
+		p := filepath.Join(local, fmt.Sprintf("f%05d.txt", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("content-%d", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		os.Chtimes(p, old, old)
+	}
+	if err := c.SyncFolder(context.Background(), c.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := c.http.Manifest(context.Background(), "proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != n {
+		t.Fatalf("manifest rows = %d, want %d", len(rows), n)
+	}
+}

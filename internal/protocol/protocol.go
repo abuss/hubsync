@@ -16,6 +16,16 @@ type DelOp struct {
 	ExpectedHash string `json:"expectedHash"`
 }
 
+// BlobsHasRequest asks which of a batch of content hashes the hub lacks;
+// BlobsHasResponse answers with the missing subset.
+type BlobsHasRequest struct {
+	Hashes []string `json:"hashes"`
+}
+
+type BlobsHasResponse struct {
+	Missing []string `json:"missing"`
+}
+
 // SyncRequest is one client's diff for one folder.
 type SyncRequest struct {
 	ClientID  string   `json:"clientId"`

@@ -224,61 +224,112 @@ func (c *Client) SyncFolder(ctx context.Context, entry config.SyncEntry) error {
 			}
 		})
 	}
-	for _, op := range append(append([]protocol.FileOp{}, adds...), mods...) {
-		if err := c.ensureBlob(ctx, entry, op); err != nil {
+	return c.pushDiff(ctx, entry, st, adds, mods, dels)
+}
+
+// pushChunk bounds ops per sync request and hashes per blob-check request.
+const pushChunk = 1000
+
+// pushDiff uploads missing content and commits the scan diff in bounded
+// chunks: big initial pushes stay visible in the hub log, survive client
+// restarts (already-committed chunks need no rework) and keep the other
+// clients pulling immediately instead of waiting for one monolithic request.
+func (c *Client) pushDiff(ctx context.Context, entry config.SyncEntry, st *FolderState, adds, mods []protocol.FileOp, dels []protocol.DelOp) error {
+	for _, ops := range [][]protocol.FileOp{adds, mods} {
+		if err := c.uploadMissing(ctx, entry, ops); err != nil {
 			return err
 		}
 	}
-	if len(adds) > 0 || len(mods) > 0 || len(dels) > 0 {
-		resp2, err := c.http.Sync(ctx, protocol.SyncRequest{
-			ClientID:  c.cfg.ClientID,
-			Folder:    entry.Folder,
-			CursorSeq: st.Cursor,
-			Adds:      adds,
-			Mods:      mods,
-			Dels:      dels,
+	send := func(a []protocol.FileOp, m []protocol.FileOp, d []protocol.DelOp) error {
+		resp, err := c.http.Sync(ctx, protocol.SyncRequest{
+			ClientID: c.cfg.ClientID, Folder: entry.Folder, CursorSeq: st.Cursor,
+			Adds: a, Mods: m, Dels: d,
 		})
 		if err != nil {
 			return err
 		}
-		for _, r := range resp2.Rejected {
+		for _, r := range resp.Rejected {
 			log.Printf("hubsync: %s rejected: %s", r.Path, r.Reason)
 		}
-		for _, op := range resp2.Ops {
-			if !strings.HasPrefix(op.Path, prefix) {
+		for _, op := range resp.Ops {
+			if !strings.HasPrefix(op.Path, entry.Folder+"/") {
 				continue
 			}
 			if err := c.applyOneOp(ctx, entry, st, op); err != nil {
 				log.Printf("hubsync: apply %s: %v", op.Path, err)
 			}
 		}
-		if resp2.RescanRequired || len(resp2.Rejected) > 0 {
+		st.Cursor = resp.ServerSeq
+		if err := c.index.Save(c.indexPath); err != nil {
+			return err
+		}
+		if resp.RescanRequired || len(resp.Rejected) > 0 {
 			// Rejected ops (e.g. compare-and-delete misses) mean local and hub
 			// diverged; a manifest pass reconciles everything for this folder.
-			if err := c.rescanFolder(ctx, entry, st); err != nil {
-				return err
-			}
+			return c.rescanFolder(ctx, entry, st)
 		}
-		st.Cursor = resp2.ServerSeq
-	}
-	return c.index.Save(c.indexPath)
-}
-
-// ensureBlob uploads local content to the hub when the hub lacks the hash.
-func (c *Client) ensureBlob(ctx context.Context, entry config.SyncEntry, op protocol.FileOp) error {
-	has, err := c.http.HasBlob(ctx, op.Hash)
-	if err != nil {
-		return err
-	}
-	if has {
 		return nil
 	}
-	f, err := os.Open(filepath.Join(entry.LocalPath, filepath.FromSlash(op.Path)))
+	for i := 0; i < len(adds); i += pushChunk {
+		if err := send(adds[i:min(i+pushChunk, len(adds))], nil, nil); err != nil {
+			return err
+		}
+	}
+	for i := 0; i < len(mods); i += pushChunk {
+		if err := send(nil, mods[i:min(i+pushChunk, len(mods))], nil); err != nil {
+			return err
+		}
+	}
+	for i := 0; i < len(dels); i += pushChunk {
+		if err := send(nil, nil, dels[i:min(i+pushChunk, len(dels))]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// uploadMissing batch-asks which content hashes the hub lacks, then streams
+// only those blobs. Chunked so a huge diff needs few round-trips, not one
+// HEAD per file.
+func (c *Client) uploadMissing(ctx context.Context, entry config.SyncEntry, ops []protocol.FileOp) error {
+	for i := 0; i < len(ops); i += pushChunk {
+		chunk := ops[i:min(i+pushChunk, len(ops))]
+		hashes := make([]string, 0, len(chunk))
+		seen := make(map[string]bool, len(chunk))
+		for _, op := range chunk {
+			if !seen[op.Hash] {
+				seen[op.Hash] = true
+				hashes = append(hashes, op.Hash)
+			}
+		}
+		missing, err := c.http.MissingBlobs(ctx, hashes)
+		if err != nil {
+			return err
+		}
+		want := make(map[string]bool, len(missing))
+		for _, h := range missing {
+			want[h] = true
+		}
+		for _, op := range chunk {
+			if !want[op.Hash] {
+				continue
+			}
+			if err := c.putLocalBlob(ctx, entry, op.Hash, op.Path); err != nil {
+				return err
+			}
+			want[op.Hash] = false // same content elsewhere in the chunk
+		}
+	}
+	return nil
+}
+
+func (c *Client) putLocalBlob(ctx context.Context, entry config.SyncEntry, hash, rel string) error {
+	f, err := os.Open(filepath.Join(entry.LocalPath, filepath.FromSlash(rel)))
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return c.http.PutBlob(ctx, op.Hash, f)
+	return c.http.PutBlob(ctx, hash, f)
 }
 
 // applyOneOp writes or deletes one hub op locally and updates the index entry.

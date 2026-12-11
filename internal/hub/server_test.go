@@ -182,3 +182,22 @@ func TestAdminAuth(t *testing.T) {
 		t.Errorf("admin route with admin token = %d, want 200", ok.StatusCode)
 	}
 }
+
+func TestBlobsHasBatch(t *testing.T) {
+	srv, e := newTestServer(t)
+	h1 := putBlob(t, e, "one")
+	h2 := putBlob(t, e, "two")
+	body := `{"hashes":["` + h1 + `","sha256:missing","` + h2 + `","sha256:gone"]}`
+	resp := doReq(t, "POST", srv.URL+"/v1/blobs/has", "tok-c1", body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var out protocol.BlobsHasResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(out.Missing, ",")
+	if got != "sha256:gone,sha256:missing" && got != "sha256:missing,sha256:gone" {
+		t.Errorf("missing = %v, want the two absent hashes", out.Missing)
+	}
+}

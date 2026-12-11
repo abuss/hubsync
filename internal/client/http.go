@@ -60,20 +60,25 @@ func (h *HTTPClient) Sync(ctx context.Context, req protocol.SyncRequest) (*proto
 	return &out, nil
 }
 
-// HasBlob reports whether the hub already stores the content under hash.
-func (h *HTTPClient) HasBlob(ctx context.Context, hash string) (bool, error) {
-	resp, err := h.do(ctx, "HEAD", "/v1/blobs/"+hash, nil)
+// MissingBlobs batch-checks which hashes the hub does not store yet.
+func (h *HTTPClient) MissingBlobs(ctx context.Context, hashes []string) ([]string, error) {
+	body, err := json.Marshal(protocol.BlobsHasRequest{Hashes: hashes})
 	if err != nil {
-		return false, err
+		return nil, err
+	}
+	resp, err := h.do(ctx, "POST", "/v1/blobs/has", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
 	}
 	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusOK:
-		return true, nil
-	case http.StatusNotFound:
-		return false, nil
+	if resp.StatusCode != http.StatusOK {
+		return nil, apiError(resp)
 	}
-	return false, apiError(resp)
+	var out protocol.BlobsHasResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out.Missing, nil
 }
 
 // PutBlob streams content into the hub under the given hash; 409 = mismatch.
