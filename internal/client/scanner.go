@@ -1,0 +1,121 @@
+package client
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"hubsync/internal/protocol"
+)
+
+// Scanner walks a folder root, applies excludes and the index cache, and
+// builds the add/mod/del diff for one sync push.
+type Scanner struct {
+	Ex *Exclude
+}
+
+// inProgressGuard skips files modified within the last second (spec §4.2):
+// half-written files are picked up by the next pass.
+const inProgressGuard = time.Second
+
+var tempSuffixes = []string{".tmp", ".part", ".swp", "~"}
+
+func isTempName(name string) bool {
+	for _, s := range tempSuffixes {
+		if strings.HasSuffix(name, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func hashFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("sha256:%x", h.Sum(nil)), nil
+}
+
+// Scan walks root and returns the diff against st, updating st.Files in place
+// (st.Cursor is untouched). Unchanged files (same size+mtime) reuse the cached
+// hash without re-reading. Symlinks and non-regular files are skipped.
+func (sc *Scanner) Scan(root string, st *FolderState) (adds, mods []protocol.FileOp, dels []protocol.DelOp, err error) {
+	seen := map[string]FileEntry{}
+	cutoff := time.Now().Add(-inProgressGuard).Unix()
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == "." {
+			return nil
+		}
+		if d.IsDir() {
+			if sc.Ex != nil && sc.Ex.Match(rel+"/") {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		if isTempName(d.Name()) {
+			return nil
+		}
+		if sc.Ex != nil && sc.Ex.Match(rel) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		mtime := info.ModTime().Unix()
+		if mtime > cutoff {
+			return nil // in progress
+		}
+		entry := FileEntry{Size: info.Size(), MTime: mtime}
+		prev, hadPrev := st.Files[rel]
+		if hadPrev && prev.Size == entry.Size && prev.MTime == entry.MTime {
+			entry.Hash = prev.Hash // cache hit, no re-read
+			seen[rel] = entry
+			return nil
+		}
+		if entry.Hash, err = hashFile(p); err != nil {
+			return err
+		}
+		seen[rel] = entry
+		mode := uint32(info.Mode().Perm())
+		switch {
+		case !hadPrev:
+			adds = append(adds, protocol.FileOp{Path: rel, Hash: entry.Hash, Size: entry.Size, Mode: mode})
+		case prev.Hash != entry.Hash:
+			mods = append(mods, protocol.FileOp{Path: rel, Hash: entry.Hash, Size: entry.Size, Mode: mode, BaseHash: prev.Hash})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for rel, prev := range st.Files {
+		if _, ok := seen[rel]; !ok {
+			dels = append(dels, protocol.DelOp{Path: rel, ExpectedHash: prev.Hash})
+		}
+	}
+	st.Files = seen
+	return adds, mods, dels, nil
+}
