@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hubsync</title>
+<style>
+:root { color-scheme: dark; }
+body { background:#111418; color:#d7dde4; font:14px/1.5 system-ui, sans-serif; margin:0; padding:2rem; }
+h1 { font-size:1.2rem; margin:0 0 1rem; }
+h2 { font-size:1rem; margin:1.5rem 0 .5rem; color:#9aa7b4; }
+table { border-collapse:collapse; width:100%; max-width:60rem; }
+th, td { text-align:left; padding:.35rem .8rem; border-bottom:1px solid #2a3038; }
+th { color:#8b98a5; font-weight:600; }
+.state-active { color:#4caf7d; }
+.state-paused { color:#e0a63f; }
+button { background:#232a33; color:#d7dde4; border:1px solid #39424d; border-radius:4px; padding:.2rem .6rem; margin-right:.3rem; cursor:pointer; }
+button:hover { background:#2d3641; }
+.overwrite td { color:#e07a5f; }
+.muted { color:#6b7683; }
+#status { margin-left:.5rem; }
+</style>
+</head>
+<body>
+<h1>hubsync <span id="status" class="muted"></span></h1>
+
+<h2>Clients</h2>
+<table id="clients-table">
+<thead><tr><th>ID</th><th>State</th><th>Last seen</th><th>Lag</th><th>Actions</th></tr></thead>
+<tbody></tbody>
+</table>
+
+<h2>Activity</h2>
+<table id="activity">
+<thead><tr><th>Time</th><th>Actor</th><th>Op</th><th>Path</th></tr></thead>
+<tbody></tbody>
+</table>
+
+<script>
+"use strict";
+const TOKEN_KEY = "hubsync-admin-token";
+
+function token() {
+  let t = sessionStorage.getItem(TOKEN_KEY);
+  if (!t) {
+    t = prompt("Admin token:");
+    if (t) sessionStorage.setItem(TOKEN_KEY, t);
+  }
+  return t;
+}
+
+function clearToken() { sessionStorage.removeItem(TOKEN_KEY); }
+
+async function api(path, opts) {
+  opts = opts || {};
+  opts.headers = Object.assign({ "Authorization": "Bearer " + token() }, opts.headers || {});
+  const resp = await fetch(path, opts);
+  if (resp.status === 401) { clearToken(); throw new Error("unauthorized"); }
+  if (!resp.ok) throw new Error(resp.status + " " + await resp.text());
+  return resp.json();
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function lagString(lag) {
+  const keys = Object.keys(lag || {}).sort();
+  if (!keys.length) return "-";
+  return keys.map(k => esc(k) + ":" + lag[k]).join(", ");
+}
+
+async function command(id, cmd) {
+  try {
+    await api("/v1/admin/clients/" + encodeURIComponent(id) + "/commands", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cmd: cmd })
+    });
+    setStatus("queued " + cmd + " for " + id);
+    refresh();
+  } catch (e) { setStatus("error: " + e.message); }
+}
+
+function setStatus(msg) { document.getElementById("status").textContent = msg; }
+
+async function refresh() {
+  try {
+    const clients = await api("/v1/admin/clients");
+    const tbody = document.querySelector("#clients-table tbody");
+    tbody.innerHTML = "";
+    for (const c of clients) {
+      const tr = document.createElement("tr");
+      tr.innerHTML =
+        "<td>" + esc(c.ID) + "</td>" +
+        '<td class="state-' + esc(c.State) + '">' + esc(c.State) + "</td>" +
+        "<td>" + (c.LastSeen ? new Date(c.LastSeen).toLocaleString() : "-") + "</td>" +
+        "<td>" + lagString(c.Lag) + "</td>" +
+        "<td>" +
+          '<button data-id="' + esc(c.ID) + '" data-cmd="trigger_sync">Trigger sync</button>' +
+          '<button data-id="' + esc(c.ID) + '" data-cmd="pause">Pause</button>' +
+          '<button data-id="' + esc(c.ID) + '" data-cmd="resume">Resume</button>' +
+        "</td>";
+      tbody.appendChild(tr);
+    }
+    const changes = await api("/v1/admin/changes?limit=50");
+    const act = document.querySelector("#activity tbody");
+    act.innerHTML = "";
+    for (const ch of changes) {
+      const tr = document.createElement("tr");
+      if (ch.Op === "overwrite") tr.className = "overwrite";
+      tr.innerHTML =
+        "<td>" + new Date(ch.Ts).toLocaleString() + "</td>" +
+        "<td>" + esc(ch.Actor) + "</td>" +
+        "<td>" + esc(ch.Op) + "</td>" +
+        "<td>" + esc(ch.Path) + "</td>";
+      act.appendChild(tr);
+    }
+    setStatus("");
+  } catch (e) {
+    setStatus("error: " + e.message);
+  }
+}
+
+document.addEventListener("click", ev => {
+  const b = ev.target.closest("button[data-cmd]");
+  if (b) command(b.dataset.id, b.dataset.cmd);
+});
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

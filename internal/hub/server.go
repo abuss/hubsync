@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"hubsync/internal/protocol"
+	"hubsync/internal/web"
 )
 
 // ServerConfig configures the HTTP API auth: one admin token plus the
@@ -69,6 +70,7 @@ func Handler(e *Engine, cfg ServerConfig) http.Handler {
 	mux.HandleFunc("GET /v1/admin/clients", adminAuth(handleAdminClients(e)))
 	mux.HandleFunc("POST /v1/admin/clients/{id}/commands", adminAuth(handleAdminCommand(e)))
 	mux.HandleFunc("GET /v1/admin/changes", adminAuth(handleAdminChanges(e)))
+	mux.Handle("/", web.Handler(cfg.AdminToken)) // dashboard; API routes are more specific
 	return mux
 }
 
