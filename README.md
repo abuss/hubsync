@@ -179,6 +179,11 @@ In the containerized config use `listen: ":8384"` and `dataDir: /data` (the
 `hubsync-data` volume then holds `hub.db` and `blobs/` durably across
 restarts).
 
+Or with the included `docker-compose.yml` (put it next to a `hub.yaml` with
+`dataDir: /data`, then `docker compose up -d`) — this is the path for NAS
+distros like ZimaOS that run compose apps. If you build the image elsewhere,
+transfer it with `docker save`/`docker load` instead of publishing it.
+
 ## Tests
 
 ```sh

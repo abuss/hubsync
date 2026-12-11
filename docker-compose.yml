@@ -1,0 +1,9 @@
+services:
+  hubsync:
+    image: hubsync:latest
+    ports:
+      - "8384:8384"
+    volumes:
+      - ./hub.yaml:/etc/hubsync/hub.yaml:ro
+      - ./data:/data
+    restart: unless-stopped
