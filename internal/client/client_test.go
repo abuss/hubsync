@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -593,4 +595,63 @@ func TestPullSkipsMissingBlob(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(local2, "a.txt")); !os.IsNotExist(err) {
 		t.Errorf("a.txt should have been skipped, err = %v", err)
 	}
+}
+
+// The rescan download phase must use a worker pool: one round-trip per file
+// over a 200k-file cross-merge is hours of wall clock on a single lane.
+func TestRescanDownloadsConcurrently(t *testing.T) {
+	srv, _ := newTestHub(t)
+	var cur, peak int32
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/blobs/") {
+			n := atomic.AddInt32(&cur, 1)
+			for {
+				p := atomic.LoadInt32(&peak)
+				if n <= p || atomic.CompareAndSwapInt32(&peak, p, n) {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond) // hold the lane open
+			atomic.AddInt32(&cur, -1)
+		}
+		srv.Config.Handler.ServeHTTP(w, r)
+	})
+	inner := httptest.NewServer(wrapped)
+	t.Cleanup(inner.Close)
+	// Seed the hub with 40 files via a push from c1 (same engine server, so
+	// inner only fronts the same hub; c2 pulls through the instrumented URL).
+	c1, local1 := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	old := time.Now().Add(-time.Hour)
+	for i := range 40 {
+		p := filepath.Join(local1, fmt.Sprintf("f%02d.txt", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("content-%d", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		os.Chtimes(p, old, old)
+	}
+	if err := c1.SyncFolder(context.Background(), c1.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	c2, local2 := setupClient(t, inner.URL, "c2", "tok2", "proj")
+	if err := c2.rescanFolder(context.Background(), c2.cfg.Sync[0], c2.index.Folder("proj")); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := countFiles(t, local2), 40; got != want {
+		t.Fatalf("c2 files = %d, want %d", got, want)
+	}
+	if peak < 2 {
+		t.Fatalf("peak concurrent blob GETs = %d, want > 1 (rescan is still serial)", peak)
+	}
+}
+
+func countFiles(t *testing.T, root string) int {
+	t.Helper()
+	n := 0
+	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && !strings.HasSuffix(p, ".json") {
+			n++
+		}
+		return nil
+	})
+	return n
 }

@@ -240,6 +240,9 @@ func (c *Client) SyncFolder(ctx context.Context, entry config.SyncEntry) error {
 // pushChunk bounds ops per sync request and hashes per blob-check request.
 const pushChunk = 1000
 
+// dlWorkers bounds parallel blob downloads during a folder rescan.
+const dlWorkers = 8
+
 // pushDiff uploads missing content and commits the scan diff in bounded
 // chunks: big initial pushes stay visible in the hub log, survive client
 // restarts (already-committed chunks need no rework) and keep the other
@@ -442,6 +445,14 @@ func (c *Client) rescanFolder(ctx context.Context, entry config.SyncEntry, st *F
 		return err
 	}
 	live := make(map[string]bool, len(rows))
+	type dl struct {
+		i      int
+		rel    string
+		hash   string
+		size   int64
+		target string
+	}
+	var todo []dl
 	for _, r := range rows {
 		rel, ok := strings.CutPrefix(r.Path, entry.Folder+"/")
 		if !ok || rel == "" || rel == ".." || strings.HasPrefix(rel, "../") {
@@ -459,15 +470,55 @@ func (c *Client) rescanFolder(ctx context.Context, entry config.SyncEntry, st *F
 		if e, ok := st.Files[rel]; ok && e.Hash == r.Hash {
 			continue // index already agrees with the hub
 		}
-		target := filepath.Join(entry.LocalPath, filepath.FromSlash(rel))
-		if err := c.writeBlob(ctx, r.Hash, r.Size, target); err != nil {
-			if errors.Is(err, ErrBlobGone) {
-				log.Printf("hubsync: %s: hub lost the blob, skipping", r.Path)
-				continue
+		todo = append(todo, dl{i: len(todo), rel: rel, hash: r.Hash, size: r.Size,
+			target: filepath.Join(entry.LocalPath, filepath.FromSlash(rel))})
+	}
+	// Downloads run on a small pool: per-file round trips dominate the wall
+	// clock of a cross-merge over a hundred thousand files. writeBlob stages
+	// a per-target tmp file and renames, so concurrent lanes are safe; the
+	// st.Files map is only touched in this goroutine.
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type res struct {
+		i int
+		e FileEntry
+	}
+	jobs := make(chan dl)
+	done := make(chan res, len(todo))
+	var fails []error
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for w := 0; w < min(dlWorkers, len(todo)); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				err := c.writeBlob(cctx, j.hash, j.size, j.target)
+				switch {
+				case err == nil:
+					done <- res{j.i, FileEntry{Size: j.size, MTime: statMTime(j.target), Hash: j.hash}}
+				case errors.Is(err, ErrBlobGone):
+					log.Printf("hubsync: %s: hub lost the blob, skipping", entry.Folder+"/"+j.rel)
+				default:
+					mu.Lock()
+					fails = append(fails, err)
+					mu.Unlock()
+					cancel() // stop the remaining lanes
+				}
 			}
-			return err
-		}
-		st.Files[rel] = FileEntry{Size: r.Size, MTime: statMTime(target), Hash: r.Hash}
+		}()
+	}
+	for _, t := range todo {
+		jobs <- t
+	}
+	close(jobs)
+	wg.Wait()
+	close(done)
+	for d := range done {
+		st.Files[todo[d.i].rel] = d.e
+	}
+	if len(fails) > 0 {
+		return fails[0]
 	}
 	// Index entries with no hub row at all mean the hub lost the file (wiped
 	// history or rejected push); drop them so the next scan re-pushes.
