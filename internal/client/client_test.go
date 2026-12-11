@@ -433,3 +433,37 @@ func TestClientChunkedInitialPush(t *testing.T) {
 		t.Fatalf("manifest rows = %d, want %d", len(rows), n)
 	}
 }
+
+// An unreadable file (rootfs trees contain them) must be logged and skipped,
+// not abort the whole folder pass.
+func TestUnreadableFileSkipped(t *testing.T) {
+	srv, _ := newTestHub(t)
+	c, local := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	if err := os.WriteFile(filepath.Join(local, "ok.txt"), []byte("fine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(local, "noperm.txt")
+	if err := os.WriteFile(bad, []byte("secret"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	os.Chtimes(filepath.Join(local, "ok.txt"), old, old)
+	os.Chtimes(bad, old, old)
+	if err := c.SyncFolder(context.Background(), c.cfg.Sync[0]); err != nil {
+		t.Fatalf("SyncFolder aborted on unreadable file: %v", err)
+	}
+	st := c.index.Folders["proj"]
+	if _, ok := st.Files["ok.txt"]; !ok {
+		t.Error("ok.txt missing from index")
+	}
+	if st.Files["noperm.txt"].Hash != "" {
+		t.Error("unreadable file got indexed")
+	}
+	rows, err := c.http.Manifest(context.Background(), "proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Path != "proj/ok.txt" {
+		t.Errorf("manifest = %v, want only ok.txt", rows)
+	}
+}

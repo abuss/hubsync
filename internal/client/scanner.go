@@ -2,9 +2,11 @@ package client
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,6 +55,13 @@ func hashFile(path string) (string, error) {
 	return fmt.Sprintf("sha256:%x", h.Sum(nil)), nil
 }
 
+// unreadableOK reports permission/gone errors on individual entries: rootfs
+// and backup trees contain files no ordinary user can read, and one such
+// file must not abort the whole folder pass.
+func unreadableOK(err error) bool {
+	return errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist)
+}
+
 // Scan walks root and returns the diff against st, updating st.Files in place
 // (st.Cursor is untouched). Unchanged files (same size+mtime) reuse the cached
 // hash without re-reading. Symlinks and non-regular files are skipped.
@@ -62,6 +71,10 @@ func (sc *Scanner) Scan(root string, st *FolderState) (adds, mods []protocol.Fil
 	cutoff := time.Now().Add(-inProgressGuard).Unix()
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if unreadableOK(err) {
+				log.Printf("hubsync: skip unreadable %s: %v", p, err)
+				return nil // WalkDir won't descend into an errored dir
+			}
 			return err
 		}
 		rel, err := filepath.Rel(root, p)
@@ -109,6 +122,11 @@ func (sc *Scanner) Scan(root string, st *FolderState) (adds, mods []protocol.Fil
 			return nil
 		}
 		if entry.Hash, err = hashFile(p); err != nil {
+			if unreadableOK(err) {
+				log.Printf("hubsync: skip unreadable %s: %v", rel, err)
+				seen[rel] = FileEntry{Size: entry.Size, MTime: entry.MTime} // keep, don't del
+				return nil
+			}
 			return err
 		}
 		seen[rel] = entry
