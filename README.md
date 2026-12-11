@@ -127,6 +127,42 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
+## Recovery
+
+To restore a folder's files from the hub:
+
+**With a client (easiest).** Point a client config at an empty directory —
+bootstrap downloads the whole tree with correct names and modes:
+
+```yaml
+clientId: restore          # must be registered in hub.yaml
+token: <random-token>
+sync:
+  - folder: proj           # hub folder to restore
+    localPath: ~/restore-here
+```
+
+Run `./hubsync client -config restore.yaml`, then remove the `restore` client
+from `hub.yaml` so it doesn't push back.
+
+**Directly from the hub disk** (only the `dataDir` available; needs
+`sqlite3`). The `head` table maps every live path to its blob; blobs are
+plain content-addressed file copies:
+
+```sh
+cd <dataDir>
+sqlite3 hub.db "SELECT path, hash FROM head WHERE deleted=0;" | while IFS='|' read -r p h; do
+  h=${h#sha256:}
+  mkdir -p "$(dirname "$p")"
+  cp "blobs/${h:0:2}/$h" "$p"
+done
+```
+
+Paths in `head` already include the `folder/` prefix. Blobs are deduplicated
+and only garbage-collected once no live path references them, so every
+non-deleted file is recoverable. Older versions of files stay recoverable by
+hash from the `changes` and `overwrites` tables until compaction prunes them.
+
 ## Tests
 
 ```sh
