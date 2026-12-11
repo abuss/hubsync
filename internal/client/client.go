@@ -369,26 +369,36 @@ func (c *Client) rescanFolder(ctx context.Context, entry config.SyncEntry, st *F
 	if err != nil {
 		return err
 	}
+	live := make(map[string]bool, len(rows))
 	for _, r := range rows {
 		rel, ok := strings.CutPrefix(r.Path, entry.Folder+"/")
 		if !ok || rel == "" || rel == ".." || strings.HasPrefix(rel, "../") {
 			continue
 		}
-		target := filepath.Join(entry.LocalPath, filepath.FromSlash(rel))
 		if r.Deleted {
+			target := filepath.Join(entry.LocalPath, filepath.FromSlash(rel))
 			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
 				return err
 			}
 			delete(st.Files, rel)
 			continue
 		}
+		live[rel] = true
 		if e, ok := st.Files[rel]; ok && e.Hash == r.Hash {
 			continue // index already agrees with the hub
 		}
+		target := filepath.Join(entry.LocalPath, filepath.FromSlash(rel))
 		if err := c.writeBlob(ctx, r.Hash, r.Size, target); err != nil {
 			return err
 		}
 		st.Files[rel] = FileEntry{Size: r.Size, MTime: statMTime(target), Hash: r.Hash}
+	}
+	// Index entries with no hub row at all mean the hub lost the file (wiped
+	// history or rejected push); drop them so the next scan re-pushes.
+	for rel := range st.Files {
+		if !live[rel] {
+			delete(st.Files, rel)
+		}
 	}
 	return nil
 }

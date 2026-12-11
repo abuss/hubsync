@@ -370,6 +370,26 @@ func TestRemoteTrigger(t *testing.T) {
 	})
 }
 
+// The hub's history was wiped (e.g. dataDir on /tmp lost): the client's
+// cursor is ahead of every retained seq. After the forced rescan the client
+// must re-push files the index believes the hub has but the manifest lacks.
+func TestHubResetClientRePushes(t *testing.T) {
+	local := t.TempDir()
+	write(t, filepath.Join(local, "a/b.txt"), "aaa")
+	state := filepath.Join(t.TempDir(), "state")
+
+	h1 := newHub(t, 0)
+	newClientWithDataDir(t, h1, "ca", "tokca", local, nil, state)
+	eventually(t, "first hub has the file", func() bool { return len(headRows(t, h1, "proj")) == 1 })
+
+	h2 := newHub(t, 0) // fresh data, same clients: the wipe
+	newClientWithDataDir(t, h2, "ca", "tokca", local, nil, state)
+	eventually(t, "fresh hub gets the file re-pushed", func() bool {
+		rows := headRows(t, h2, "proj")
+		return len(rows) == 1 && !rows[0].Deleted && rows[0].Hash == hashOf(t, "aaa")
+	})
+}
+
 func TestCompactionBoundsLog(t *testing.T) {
 	dir := t.TempDir()
 	db, err := hub.OpenDB(filepath.Join(dir, "hub.db"))

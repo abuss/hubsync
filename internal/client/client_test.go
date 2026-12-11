@@ -44,12 +44,18 @@ func newTestHub(t *testing.T) (*httptest.Server, *hub.Engine) {
 func setupClient(t *testing.T, hubURL, id, token, folder string) (*Client, string) {
 	t.Helper()
 	local := t.TempDir()
+	return setupSavedClient(t, hubURL, id, token, folder, local, t.TempDir()), local
+}
+
+// setupSavedClient builds a client over an existing local dir and saved index.
+func setupSavedClient(t *testing.T, hubURL, id, token, folder, local, dataDir string) *Client {
+	t.Helper()
 	cfg := &config.ClientConfig{
 		Hub:      hubURL,
 		ClientID: id,
 		Token:    token,
 		Sync:     []config.SyncEntry{{Folder: folder, LocalPath: local}},
-		DataDir:  t.TempDir(),
+		DataDir:  dataDir,
 		Poll: config.PollConfig{
 			RescanInterval:   "10m",
 			SettleDebounce:   "200ms",
@@ -64,7 +70,7 @@ func setupClient(t *testing.T, hubURL, id, token, folder string) (*Client, strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	return c, local
+	return c
 }
 
 func putBlobToEngine(t *testing.T, e *hub.Engine, content string) string {
@@ -309,4 +315,34 @@ func TestClientLWWAdoptsHubVersion(t *testing.T) {
 	if count != 1 {
 		t.Errorf("overwrites = %d, want 1", count)
 	}
+}
+
+// The hub's history was wiped (fresh dataDir): a client whose saved index is
+// intact must notice the empty manifest and re-push its files.
+func TestClientRepublishesAfterHubWipe(t *testing.T) {
+	ctx := context.Background()
+	srv1, _ := newTestHub(t)
+	c1, local := setupClient(t, srv1.URL, "c1", "tok1", "proj")
+	write(t, local, "note.txt", "hello hub")
+	old := time.Now().Add(-time.Hour) // pass the in-progress guard
+	os.Chtimes(filepath.Join(local, "note.txt"), old, old)
+	if err := c1.SyncFolder(ctx, c1.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	srv2, _ := newTestHub(t) // same clients, empty state: the wipe
+	c2 := setupSavedClient(t, srv2.URL, "c1", "tok1", "proj", local, c1.cfg.DataDir)
+	if err := c2.SyncFolder(ctx, c2.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := c2.http.Manifest(ctx, "proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Path == "proj/note.txt" && !r.Deleted {
+			return
+		}
+	}
+	t.Fatalf("re-pushed file missing from wiped hub manifest: %v", rows)
 }
