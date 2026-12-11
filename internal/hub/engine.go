@@ -18,9 +18,10 @@ import (
 const opWindow = 5000
 
 type Engine struct {
-	DB     *DB
-	Blobs  *blobstore.Store
-	notify chan struct{}
+	DB         *DB
+	Blobs      *blobstore.Store
+	Compaction CompactConfig
+	notify     chan struct{}
 }
 
 func NewEngine(db *DB, blobs *blobstore.Store) *Engine {
@@ -168,6 +169,7 @@ func (e *Engine) ApplySync(req protocol.SyncRequest) (*protocol.SyncResponse, er
 		return fail(err)
 	}
 	e.wake()
+	e.MaybeCompact()
 	return e.responseFor(req, rejected)
 }
 

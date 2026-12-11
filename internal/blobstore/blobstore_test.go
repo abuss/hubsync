@@ -108,3 +108,24 @@ func TestDelete(t *testing.T) {
 		t.Errorf("Delete of missing blob = %v, want nil", err)
 	}
 }
+
+func TestList(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := New(dir)
+	h1 := hashOf([]byte("one"))
+	h2 := hashOf([]byte("two"))
+	s.Put(bytes.NewReader([]byte("one")), h1)
+	s.Put(bytes.NewReader([]byte("two")), h2)
+	got, err := s.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Errorf("List = %v, want 2 hashes", got)
+	}
+	s.Delete(h1)
+	got, _ = s.List()
+	if len(got) != 1 || got[0] != h2 {
+		t.Errorf("List after delete = %v, want [%s]", got, h2)
+	}
+}

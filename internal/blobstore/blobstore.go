@@ -101,3 +101,28 @@ func (s *Store) Delete(hash string) error {
 	}
 	return err
 }
+
+// List returns the full hashes of all blobs currently in the store.
+func (s *Store) List() ([]string, error) {
+	shards, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, sh := range shards {
+		if !sh.IsDir() {
+			continue
+		}
+		entries, err := os.ReadDir(filepath.Join(s.dir, sh.Name()))
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			out = append(out, "sha256:"+e.Name())
+		}
+	}
+	return out, nil
+}
