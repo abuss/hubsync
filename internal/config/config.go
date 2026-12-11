@@ -125,9 +125,6 @@ func LoadClient(path string) (*ClientConfig, error) {
 	if cfg.Token == "" {
 		return nil, fmt.Errorf("client config: token is required")
 	}
-	if len(cfg.Sync) == 0 {
-		return nil, fmt.Errorf("client config: at least one sync entry is required")
-	}
 	seenFolder := map[string]bool{}
 	var seenPath []string
 	for i := range cfg.Sync {

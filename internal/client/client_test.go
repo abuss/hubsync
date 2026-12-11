@@ -381,3 +381,29 @@ func TestStaleIndexZeroCursorRepublishes(t *testing.T) {
 	}
 	t.Fatalf("stale-index client never re-pushed to fresh hub: %v", rows)
 }
+
+// A client with no sync entries stays up and subscribed (for later commands)
+// without busy-looping.
+func TestClientNoSyncEntries(t *testing.T) {
+	srv, _ := newTestHub(t)
+	cfg := &config.ClientConfig{
+		Hub: srv.URL, ClientID: "c1", Token: "tok1", DataDir: t.TempDir(),
+		Poll: config.PollConfig{RescanInterval: "10m", SettleDebounce: "200ms", FallbackInterval: "5m"},
+	}
+	index, err := LoadIndex(cfg.DataDir + "/index.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(cfg, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	time.Sleep(500 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
