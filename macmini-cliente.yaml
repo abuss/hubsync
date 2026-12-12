@@ -1,0 +1,8 @@
+hub: http://miniws:8384
+clientId: macmini
+token: macmini   # must match the hub's clients entry
+sync:
+  - folder: nixos
+    localPath: ~/Tmp/nixos
+exclude: ["*.tmp", node_modules]
+dataDir: ~/.local/state/hubsync

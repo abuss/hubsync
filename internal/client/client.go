@@ -461,7 +461,10 @@ func (c *Client) rescanFolder(ctx context.Context, entry config.SyncEntry, st *F
 		if r.Deleted {
 			target := filepath.Join(entry.LocalPath, filepath.FromSlash(rel))
 			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
-				return err
+				if !os.IsPermission(err) {
+					return err
+				}
+				log.Printf("hubsync: %s: local file not deletable, skipping", r.Path)
 			}
 			delete(st.Files, rel)
 			continue
@@ -499,6 +502,8 @@ func (c *Client) rescanFolder(ctx context.Context, entry config.SyncEntry, st *F
 					done <- res{j.i, FileEntry{Size: j.size, MTime: statMTime(j.target), Hash: j.hash}}
 				case errors.Is(err, ErrBlobGone):
 					log.Printf("hubsync: %s: hub lost the blob, skipping", entry.Folder+"/"+j.rel)
+				case os.IsPermission(err):
+					log.Printf("hubsync: %s: local file not writable, skipping", entry.Folder+"/"+j.rel)
 				default:
 					mu.Lock()
 					fails = append(fails, err)

@@ -655,3 +655,31 @@ func countFiles(t *testing.T, root string) int {
 	})
 	return n
 }
+
+// An unwritable local path (root-owned build trees) must not abort a rescan:
+// skip that file like the unreadable/hub-gone cases and keep the rest.
+func TestRescanSkipsUnwritableLocalPaths(t *testing.T) {
+	srv, _ := newTestHub(t)
+	c1, local1 := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	old := time.Now().Add(-time.Hour)
+	for _, p := range []string{"f1.txt", "sub/f2.txt"} {
+		full := filepath.Join(local1, filepath.FromSlash(p))
+		os.MkdirAll(filepath.Dir(full), 0o755)
+		if err := os.WriteFile(full, []byte("x-"+p), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		os.Chtimes(full, old, old)
+	}
+	if err := c1.SyncFolder(context.Background(), c1.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	c2, local2 := setupClient(t, srv.URL, "c2", "tok2", "proj")
+	os.MkdirAll(filepath.Join(local2, "sub"), 0o555) // read-only dir
+	defer os.Chmod(filepath.Join(local2, "sub"), 0o755)
+	if err := c2.rescanFolder(context.Background(), c2.cfg.Sync[0], c2.index.Folder("proj")); err != nil {
+		t.Fatalf("rescan aborted on unwritable path: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(local2, "f1.txt")); err != nil {
+		t.Fatalf("writable file not downloaded: %v", err)
+	}
+}
