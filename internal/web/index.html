@@ -26,7 +26,7 @@ button:hover { background:#2d3641; }
 
 <h2>Clients</h2>
 <table id="clients-table">
-<thead><tr><th>ID</th><th>State</th><th>Last seen</th><th>Lag</th><th>Actions</th></tr></thead>
+<thead><tr><th>ID</th><th>State</th><th>Last seen</th><th>Pending</th><th>Actions</th></tr></thead>
 <tbody></tbody>
 </table>
 
@@ -64,10 +64,10 @@ function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-function lagString(lag) {
-  const keys = Object.keys(lag || {}).sort();
+function pendingString(pending) {
+  const keys = Object.keys(pending || {}).sort();
   if (!keys.length) return "-";
-  return keys.map(k => esc(k) + ":" + lag[k]).join(", ");
+  return keys.map(k => esc(k) + ":" + pending[k]).join(", ");
 }
 
 async function command(id, cmd) {
@@ -95,7 +95,7 @@ async function refresh() {
         "<td>" + esc(c.ID) + "</td>" +
         '<td class="state-' + esc(c.State) + '">' + esc(c.State) + "</td>" +
         "<td>" + (c.LastSeen ? new Date(c.LastSeen).toLocaleString() : "-") + "</td>" +
-        "<td>" + lagString(c.Lag) + "</td>" +
+        "<td>" + pendingString(c.Pending) + "</td>" +
         "<td>" +
           '<button data-id="' + esc(c.ID) + '" data-cmd="trigger_sync">Trigger sync</button>' +
           '<button data-id="' + esc(c.ID) + '" data-cmd="pause">Pause</button>' +

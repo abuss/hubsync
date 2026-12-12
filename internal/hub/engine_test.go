@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -407,16 +408,26 @@ func TestManifestAndFolders(t *testing.T) {
 	}
 }
 
-func TestClientsLag(t *testing.T) {
+func TestClientsPending(t *testing.T) {
 	e := newTestEngine(t)
 	if _, err := e.DB.Exec(`INSERT INTO clients (id, token_hash) VALUES ('c1','x')`); err != nil {
 		t.Fatal(err)
 	}
-	h := putBlob(t, e, "lag")
-	if _, err := e.ApplySync(protocol.SyncRequest{
-		ClientID: "c1", Folder: "proj",
-		Adds: []protocol.FileOp{{Path: "l.txt", Hash: h, Size: 3}},
-	}); err != nil {
+	h := putBlob(t, e, "p")
+	for _, f := range []struct{ folder, name string }{
+		{"proj", "a"}, {"other", "b"}, {"proj", "c"},
+		{"a%b", "d"}, {"aXb", "e"}, {"other", "f"},
+	} {
+		if _, err := e.ApplySync(protocol.SyncRequest{
+			ClientID: "c1", Folder: f.folder,
+			Adds: []protocol.FileOp{{Path: f.name + ".txt", Hash: h, Size: 3}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Park c1's proj cursor after its first row: only the proj rows after
+	// that count, and a folder named like a wildcard must not match others.
+	if _, err := e.DB.Exec(`UPDATE client_folders SET cursor_seq=1 WHERE client_id='c1' AND folder='proj'`); err != nil {
 		t.Fatal(err)
 	}
 	clients, err := e.Clients()
@@ -426,7 +437,8 @@ func TestClientsLag(t *testing.T) {
 	if len(clients) != 1 || clients[0].ID != "c1" {
 		t.Fatalf("clients = %+v", clients)
 	}
-	if clients[0].Lag["proj"] != 1 {
-		t.Errorf("lag = %v, want proj:1", clients[0].Lag)
+	want := map[string]int64{"proj": 1, "other": 2, "a%b": 1, "aXb": 1}
+	if !reflect.DeepEqual(clients[0].Pending, want) {
+		t.Errorf("pending = %v, want %v", clients[0].Pending, want)
 	}
 }

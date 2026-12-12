@@ -212,20 +212,20 @@ func writeClients(w io.Writer, baseURL, token string) error {
 		ID       string
 		State    string
 		LastSeen int64
-		Lag      map[string]int64
+		Pending  map[string]int64
 	}
 	if err := json.Unmarshal(data, &clients); err != nil {
 		return err
 	}
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "CLIENT\tSTATE\tLAST SEEN\tLAG")
+	fmt.Fprintln(tw, "CLIENT\tSTATE\tLAST SEEN\tPENDING")
 	for _, c := range clients {
-		lags := make([]string, 0, len(c.Lag))
-		for f, n := range c.Lag {
-			lags = append(lags, fmt.Sprintf("%s=%d", f, n))
+		pend := make([]string, 0, len(c.Pending))
+		for f, n := range c.Pending {
+			pend = append(pend, fmt.Sprintf("%s=%d", f, n))
 		}
-		sort.Strings(lags)
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", c.ID, c.State, relTime(c.LastSeen), strings.Join(lags, " "))
+		sort.Strings(pend)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", c.ID, c.State, relTime(c.LastSeen), strings.Join(pend, " "))
 	}
 	return tw.Flush()
 }

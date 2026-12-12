@@ -202,7 +202,7 @@ type ClientInfo struct {
 	ID       string
 	State    string
 	LastSeen int64
-	Lag      map[string]int64 // per folder: serverMaxSeq - client cursor
+	Pending  map[string]int64 // per folder: rows newer than the client's cursor
 }
 
 // OpsSince returns up to limit+1 ops for a folder after cursor. If more than
@@ -430,12 +430,11 @@ func (e *Engine) ConsumeCommands(clientID string) []protocol.Command {
 	return cmds
 }
 
-// Clients lists registered clients with per-folder lag (serverMax - cursor).
+// Clients lists registered clients with per-folder pending counts: change
+// rows newer than the client's cursor for that folder. Unlike a raw cursor
+// delta this is the real backlog -- an idle folder stays at 0 no matter how
+// much other folders' traffic moves the global sequence.
 func (e *Engine) Clients() ([]ClientInfo, error) {
-	var serverMax int64
-	if err := e.DB.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM changes`).Scan(&serverMax); err != nil {
-		return nil, err
-	}
 	rows, err := e.DB.Query(`SELECT id, state, COALESCE(last_seen,0) FROM clients ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -447,7 +446,7 @@ func (e *Engine) Clients() ([]ClientInfo, error) {
 		if err := rows.Scan(&c.ID, &c.State, &c.LastSeen); err != nil {
 			return nil, err
 		}
-		c.Lag = map[string]int64{}
+		c.Pending = map[string]int64{}
 		frows, err := e.DB.Query(`SELECT folder, cursor_seq FROM client_folders WHERE client_id=?`, c.ID)
 		if err != nil {
 			return nil, err
@@ -459,7 +458,17 @@ func (e *Engine) Clients() ([]ClientInfo, error) {
 				frows.Close()
 				return nil, err
 			}
-			c.Lag[folder] = serverMax - cursor
+			// Escape LIKE metacharacters so a folder named a%b counts only
+			// itself, not every folder starting with "a".
+			esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(folder)
+			var n int64
+			if err := e.DB.QueryRow(`SELECT COUNT(*) FROM changes
+				WHERE seq > ? AND (path = ? OR path LIKE ? ESCAPE '\')`,
+				cursor, folder, esc+"/%").Scan(&n); err != nil {
+				frows.Close()
+				return nil, err
+			}
+			c.Pending[folder] = n
 		}
 		frows.Close()
 		out = append(out, c)
