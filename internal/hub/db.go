@@ -5,6 +5,7 @@ package hub
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -21,6 +22,7 @@ CREATE TABLE IF NOT EXISTS changes (
 	hash       TEXT,
 	size       INTEGER,
 	mode       INTEGER,
+	mtime      INTEGER,
 	actor      TEXT NOT NULL,
 	ts         INTEGER NOT NULL
 );
@@ -32,6 +34,7 @@ CREATE TABLE IF NOT EXISTS head (
 	hash       TEXT,
 	size       INTEGER,
 	mode       INTEGER,
+	mtime      INTEGER,
 	deleted    INTEGER NOT NULL DEFAULT 0
 );
 
@@ -76,6 +79,17 @@ func OpenDB(path string) (*DB, error) {
 		sqlDB.Close()
 		return nil, err
 	}
+	// The mtime column postdates the first release: upgrade existing
+	// databases in place (fresh ones already have it from the schema).
+	for _, stmt := range []string{
+		`ALTER TABLE changes ADD COLUMN mtime INTEGER`,
+		`ALTER TABLE head ADD COLUMN mtime INTEGER`,
+	} {
+		if _, err := sqlDB.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			sqlDB.Close()
+			return nil, err
+		}
+	}
 	return &DB{sqlDB}, nil
 }
 
@@ -86,6 +100,7 @@ type HeadRow struct {
 	Hash    string
 	Size    int64
 	Mode    uint32
+	MTime   int64
 	Deleted bool
 }
 
@@ -97,6 +112,7 @@ type ChangeRow struct {
 	Hash  string
 	Size  int64
 	Mode  uint32
+	MTime int64
 	Actor string
 	Ts    int64
 }

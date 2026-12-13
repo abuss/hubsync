@@ -138,7 +138,7 @@ func (sc *Scanner) Scan(root string, st *FolderState) (adds, mods []protocol.Fil
 		mode := uint32(info.Mode().Perm())
 		switch {
 		case !hadPrev:
-			adds = append(adds, protocol.FileOp{Path: rel, Hash: entry.Hash, Size: entry.Size, Mode: mode})
+			adds = append(adds, protocol.FileOp{Path: rel, Hash: entry.Hash, Size: entry.Size, Mode: mode, MTime: mtime})
 			if sc.OnAddChunk != nil && len(adds) >= pushChunk {
 				if err := sc.OnAddChunk(adds); err != nil {
 					return err
@@ -146,7 +146,7 @@ func (sc *Scanner) Scan(root string, st *FolderState) (adds, mods []protocol.Fil
 				adds = nil
 			}
 		case prev.Hash != entry.Hash:
-			mods = append(mods, protocol.FileOp{Path: rel, Hash: entry.Hash, Size: entry.Size, Mode: mode, BaseHash: prev.Hash})
+			mods = append(mods, protocol.FileOp{Path: rel, Hash: entry.Hash, Size: entry.Size, Mode: mode, MTime: mtime, BaseHash: prev.Hash})
 		}
 		return nil
 	})

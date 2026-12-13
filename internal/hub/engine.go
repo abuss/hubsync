@@ -65,6 +65,7 @@ type putOp struct {
 	hash     string
 	size     int64
 	mode     uint32
+	mtime    int64
 	baseHash string
 }
 
@@ -92,7 +93,7 @@ func (e *Engine) ApplySync(req protocol.SyncRequest) (*protocol.SyncResponse, er
 				rejected = append(rejected, protocol.Rejected{Path: req.Folder + "/" + rel, Reason: "blob missing"})
 				continue
 			}
-			puts = append(puts, putOp{req.Folder + "/" + rel, op.Hash, op.Size, op.Mode, op.BaseHash})
+			puts = append(puts, putOp{req.Folder + "/" + rel, op.Hash, op.Size, op.Mode, op.MTime, op.BaseHash})
 		}
 	}
 	for _, d := range req.Dels {
@@ -131,15 +132,15 @@ func (e *Engine) ApplySync(req protocol.SyncRequest) (*protocol.SyncResponse, er
 				return fail(err)
 			}
 		}
-		res, err := conn.ExecContext(ctx, `INSERT INTO changes (op, path, hash, size, mode, actor, ts) VALUES ('put',?,?,?,?,?,?)`,
-			p.full, p.hash, p.size, p.mode, req.ClientID, now)
+		res, err := conn.ExecContext(ctx, `INSERT INTO changes (op, path, hash, size, mode, mtime, actor, ts) VALUES ('put',?,?,?,?,?,?,?)`,
+			p.full, p.hash, p.size, p.mode, p.mtime, req.ClientID, now)
 		if err != nil {
 			return fail(err)
 		}
 		seq, _ := res.LastInsertId()
-		if _, err := conn.ExecContext(ctx, `INSERT INTO head (path, seq, hash, size, mode, deleted) VALUES (?,?,?,?,?,0)
-			ON CONFLICT(path) DO UPDATE SET seq=excluded.seq, hash=excluded.hash, size=excluded.size, mode=excluded.mode, deleted=0`,
-			p.full, seq, p.hash, p.size, p.mode); err != nil {
+		if _, err := conn.ExecContext(ctx, `INSERT INTO head (path, seq, hash, size, mode, mtime, deleted) VALUES (?,?,?,?,?,?,0)
+			ON CONFLICT(path) DO UPDATE SET seq=excluded.seq, hash=excluded.hash, size=excluded.size, mode=excluded.mode, mtime=excluded.mtime, deleted=0`,
+			p.full, seq, p.hash, p.size, p.mode, p.mtime); err != nil {
 			return fail(err)
 		}
 	}
@@ -210,7 +211,7 @@ type ClientInfo struct {
 // rescans when a nonzero cursor was compacted past (behind oldest retained seq).
 func (e *Engine) OpsSince(folder string, cursor int64, limit int) ([]protocol.Op, int64, bool, error) {
 	prefix := folder + "/"
-	rows, err := e.DB.Query(`SELECT seq, op, path, COALESCE(hash,''), COALESCE(size,0), COALESCE(mode,0)
+	rows, err := e.DB.Query(`SELECT seq, op, path, COALESCE(hash,''), COALESCE(size,0), COALESCE(mode,0), COALESCE(mtime,0)
 		FROM changes WHERE seq > ? AND substr(path,1,?)=? ORDER BY seq LIMIT ?`,
 		cursor, len(prefix), prefix, limit+1)
 	if err != nil {
@@ -220,7 +221,7 @@ func (e *Engine) OpsSince(folder string, cursor int64, limit int) ([]protocol.Op
 	var ops []protocol.Op
 	for rows.Next() {
 		var o protocol.Op
-		if err := rows.Scan(&o.Seq, &o.Op, &o.Path, &o.Hash, &o.Size, &o.Mode); err != nil {
+		if err := rows.Scan(&o.Seq, &o.Op, &o.Path, &o.Hash, &o.Size, &o.Mode, &o.MTime); err != nil {
 			return nil, 0, false, err
 		}
 		ops = append(ops, o)
@@ -336,7 +337,7 @@ func (e *Engine) subscribeCheck(clientID string, cursors map[string]int64) (*pro
 // Manifest returns all head rows for a folder, including deleted tombstones.
 func (e *Engine) Manifest(folder string) ([]HeadRow, error) {
 	prefix := folder + "/"
-	rows, err := e.DB.Query(`SELECT path, seq, COALESCE(hash,''), COALESCE(size,0), COALESCE(mode,0), deleted
+	rows, err := e.DB.Query(`SELECT path, seq, COALESCE(hash,''), COALESCE(size,0), COALESCE(mode,0), deleted, COALESCE(mtime,0)
 		FROM head WHERE substr(path,1,?)=? ORDER BY path`, len(prefix), prefix)
 	if err != nil {
 		return nil, err
@@ -346,7 +347,7 @@ func (e *Engine) Manifest(folder string) ([]HeadRow, error) {
 	for rows.Next() {
 		var h HeadRow
 		var deleted int
-		if err := rows.Scan(&h.Path, &h.Seq, &h.Hash, &h.Size, &h.Mode, &deleted); err != nil {
+		if err := rows.Scan(&h.Path, &h.Seq, &h.Hash, &h.Size, &h.Mode, &deleted, &h.MTime); err != nil {
 			return nil, err
 		}
 		h.Deleted = deleted == 1

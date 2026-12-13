@@ -408,6 +408,37 @@ func TestManifestAndFolders(t *testing.T) {
 	}
 }
 
+// Puts carry the sender's mtime through the change log and the manifest, so
+// receivers can restore it (tools like make/rsync depend on it).
+func TestSyncCarriesMTime(t *testing.T) {
+	e := newTestEngine(t)
+	if _, err := e.DB.Exec(`INSERT INTO clients (id, token_hash) VALUES ('c1','x')`); err != nil {
+		t.Fatal(err)
+	}
+	h := putBlob(t, e, "mtime")
+	const mt = 1700000000
+	if _, err := e.ApplySync(protocol.SyncRequest{
+		ClientID: "c1", Folder: "proj",
+		Adds: []protocol.FileOp{{Path: "m.txt", Hash: h, Size: 5, MTime: mt}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ops, _, _, err := e.OpsSince("proj", 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 1 || ops[0].MTime != mt {
+		t.Errorf("ops = %+v, want MTime %d", ops, mt)
+	}
+	rows, err := e.Manifest("proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].MTime != mt {
+		t.Errorf("manifest = %+v, want MTime %d", rows, mt)
+	}
+}
+
 func TestClientsPending(t *testing.T) {
 	e := newTestEngine(t)
 	if _, err := e.DB.Exec(`INSERT INTO clients (id, token_hash) VALUES ('c1','x')`); err != nil {

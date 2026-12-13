@@ -7,6 +7,7 @@ type FileOp struct {
 	Hash     string `json:"hash"`
 	Size     int64  `json:"size"`
 	Mode     uint32 `json:"mode"`
+	MTime    int64  `json:"mtime,omitempty"`
 	BaseHash string `json:"baseHash,omitempty"`
 }
 
@@ -38,12 +39,13 @@ type SyncRequest struct {
 
 // Op is a change-log entry as delivered to clients. Path is the full hub path.
 type Op struct {
-	Seq  int64  `json:"seq"`
-	Op   string `json:"op"` // put | del
-	Path string `json:"path"`
-	Hash string `json:"hash,omitempty"`
-	Size int64  `json:"size"`
-	Mode uint32 `json:"mode"`
+	Seq   int64  `json:"seq"`
+	Op    string `json:"op"` // put | del
+	Path  string `json:"path"`
+	Hash  string `json:"hash,omitempty"`
+	Size  int64  `json:"size"`
+	Mode  uint32 `json:"mode"`
+	MTime int64  `json:"mtime,omitempty"`
 }
 
 // Command is a server→client control message.

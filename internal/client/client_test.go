@@ -656,6 +656,50 @@ func countFiles(t *testing.T, root string) int {
 	return n
 }
 
+// Sync must preserve the sender's mtime on both delivery paths: ops pulled
+// through SyncFolder and manifest downloads through rescanFolder. Without
+// this, every machine stamps its own download time and time-based tooling
+// (make, rsync, backups) sees inconsistent files.
+func TestSyncPreservesFileMTime(t *testing.T) {
+	srv, _ := newTestHub(t)
+	c1, local1 := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	x1 := filepath.Join(local1, "x.txt")
+	if err := os.WriteFile(x1, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mt := time.Now().Add(-time.Hour).Unix()
+	os.Chtimes(x1, time.Unix(mt, 0), time.Unix(mt, 0))
+	if err := c1.SyncFolder(context.Background(), c1.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	// Ops path: c2 pulls the put.
+	c2, local2 := setupClient(t, srv.URL, "c2", "tok2", "proj")
+	if err := c2.SyncFolder(context.Background(), c2.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := mtimeOf(t, filepath.Join(local2, "x.txt")); got != mt {
+		t.Errorf("c2 mtime = %d, want %d", got, mt)
+	}
+	// Manifest path: cA rescans from an empty index (cA is pre-registered
+	// by testHubHandler; an unknown client would 401 before the rescan).
+	c3, local3 := setupClient(t, srv.URL, "cA", "tokA", "proj")
+	if err := c3.rescanFolder(context.Background(), c3.cfg.Sync[0], c3.index.Folder("proj")); err != nil {
+		t.Fatal(err)
+	}
+	if got := mtimeOf(t, filepath.Join(local3, "x.txt")); got != mt {
+		t.Errorf("c3 mtime = %d, want %d", got, mt)
+	}
+}
+
+func mtimeOf(t *testing.T, p string) int64 {
+	t.Helper()
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatalf("stat %s: %v", p, err)
+	}
+	return info.ModTime().Unix()
+}
+
 // A rescan tombstone must not destroy an unpushed local edit. The pull path
 // guards this (applyOneOp skips dels for locally-modified files); rescanFolder
 // must too, or a rescan racing another client's delete loses the edit.
