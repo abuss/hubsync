@@ -11,6 +11,7 @@ import (
 type FileEntry struct {
 	Size  int64  `json:"size"`
 	MTime int64  `json:"mtime"`
+	Mode  uint32 `json:"mode,omitempty"` // permission bits last known; 0 = unknown (index predates mode tracking)
 	Hash  string `json:"hash"`
 }
 

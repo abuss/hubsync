@@ -727,6 +727,105 @@ func TestSyncPreservesExecBit(t *testing.T) {
 	}
 }
 
+// chmod-only edits must propagate like content edits: the scanner notices a
+// mode change even when size+mtime are unchanged, pushes a mode-only mod,
+// and receivers apply it in place (same hash — no re-download).
+func TestSyncPropagatesChmod(t *testing.T) {
+	srv, _ := newTestHub(t)
+	c1, local1 := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	x1 := filepath.Join(local1, "tool.sh")
+	if err := os.WriteFile(x1, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mt := time.Now().Add(-time.Hour).Unix()
+	os.Chtimes(x1, time.Unix(mt, 0), time.Unix(mt, 0))
+	if err := c1.SyncFolder(context.Background(), c1.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	c2, local2 := setupClient(t, srv.URL, "c2", "tok2", "proj")
+	if err := c2.SyncFolder(context.Background(), c2.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := modeOf(t, filepath.Join(local2, "tool.sh")); got != 0o644 {
+		t.Fatalf("c2 initial mode = %o, want 644", got)
+	}
+	// chmod on c1: same content, new mode → mode-only mod.
+	if err := os.Chmod(x1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.SyncFolder(context.Background(), c1.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.SyncFolder(context.Background(), c2.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := modeOf(t, filepath.Join(local2, "tool.sh")); got != 0o755 {
+		t.Errorf("c2 mode = %o, want 755", got)
+	}
+	// chmod on c2 propagates back the same way.
+	if err := os.Chmod(filepath.Join(local2, "tool.sh"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.SyncFolder(context.Background(), c2.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.SyncFolder(context.Background(), c1.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := modeOf(t, filepath.Join(local1, "tool.sh")); got != 0o750 {
+		t.Errorf("c1 mode = %o, want 750", got)
+	}
+}
+
+// A receiver whose on-disk mode drifted from the manifest (file landed
+// before mode apply, index seeded the drifted mode) is reconciled on the
+// next rescan without re-downloading — but an unpushed local chmod survives.
+func TestRescanReconcilesModeDrift(t *testing.T) {
+	srv, _ := newTestHub(t)
+	c1, local1 := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	x1 := filepath.Join(local1, "tool.sh")
+	if err := os.WriteFile(x1, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(x1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mt := time.Now().Add(-time.Hour).Unix()
+	os.Chtimes(x1, time.Unix(mt, 0), time.Unix(mt, 0))
+	if err := c1.SyncFolder(context.Background(), c1.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	c2, local2 := setupClient(t, srv.URL, "c2", "tok2", "proj")
+	if err := c2.SyncFolder(context.Background(), c2.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	x2 := filepath.Join(local2, "tool.sh")
+	// Simulate pre-fix drift: the disk lost its mode and the index seeded it.
+	if err := os.Chmod(x2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := c2.index.Folder("proj")
+	e := st.Files["tool.sh"]
+	e.Mode = 0o644
+	st.Files["tool.sh"] = e
+	if err := c2.rescanFolder(context.Background(), c2.cfg.Sync[0], st); err != nil {
+		t.Fatal(err)
+	}
+	if got := modeOf(t, x2); got != 0o755 {
+		t.Errorf("mode after rescan = %o, want 755", got)
+	}
+	// An unpushed local chmod must survive the rescan (the scanner pushes it).
+	if err := os.Chmod(x2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.rescanFolder(context.Background(), c2.cfg.Sync[0], st); err != nil {
+		t.Fatal(err)
+	}
+	if got := modeOf(t, x2); got != 0o700 {
+		t.Errorf("local chmod reverted: mode = %o, want 700", got)
+	}
+}
+
 func modeOf(t *testing.T, p string) os.FileMode {
 	t.Helper()
 	info, err := os.Stat(p)

@@ -120,9 +120,17 @@ func (sc *Scanner) Scan(root string, st *FolderState) (adds, mods []protocol.Fil
 			return nil
 		}
 		entry := FileEntry{Size: info.Size(), MTime: mtime}
+		mode := uint32(info.Mode().Perm())
+		entry.Mode = mode
 		prev, hadPrev := st.Files[rel]
 		if hadPrev && prev.Size == entry.Size && prev.MTime == entry.MTime {
 			entry.Hash = prev.Hash // cache hit, no re-read
+			if prev.Mode != 0 && prev.Mode != mode {
+				// chmod-only change: same content, new mode — push a mod so
+				// the mode propagates; receivers apply it without re-downloading.
+				// prev.Mode == 0 (index predates mode tracking) seeds silently.
+				mods = append(mods, protocol.FileOp{Path: rel, Hash: prev.Hash, Size: entry.Size, Mode: mode, MTime: mtime, BaseHash: prev.Hash})
+			}
 			seen[rel] = entry
 			return nil
 		}
@@ -135,7 +143,6 @@ func (sc *Scanner) Scan(root string, st *FolderState) (adds, mods []protocol.Fil
 			return err
 		}
 		seen[rel] = entry
-		mode := uint32(info.Mode().Perm())
 		switch {
 		case !hadPrev:
 			adds = append(adds, protocol.FileOp{Path: rel, Hash: entry.Hash, Size: entry.Size, Mode: mode, MTime: mtime})

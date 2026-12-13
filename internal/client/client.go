@@ -365,6 +365,17 @@ func (c *Client) applyOneOp(ctx context.Context, entry config.SyncEntry, st *Fol
 	switch op.Op {
 	case "put":
 		if e, ok := st.Files[rel]; ok && e.Hash == op.Hash {
+			// Same content: a mode-only change still needs applying (chmod
+			// propagation) — without re-downloading. Unpushed local edits
+			// are left for the push phase; LWW decides.
+			if op.Mode > 0 && e.Mode != op.Mode && !locallyModified(target, e) {
+				if err := os.Chmod(target, os.FileMode(op.Mode)); err != nil {
+					log.Printf("hubsync: %s: mode apply failed: %v", target, err)
+				} else {
+					e.Mode = op.Mode
+					st.Files[rel] = e
+				}
+			}
 			return nil // already have this exact content (self-echo)
 		}
 		if locallyModified(target, st.Files[rel]) {
@@ -373,7 +384,7 @@ func (c *Client) applyOneOp(ctx context.Context, entry config.SyncEntry, st *Fol
 		if err := c.writeBlob(ctx, op.Hash, op.Size, op.MTime, op.Mode, target); err != nil {
 			return err
 		}
-		st.Files[rel] = FileEntry{Size: op.Size, MTime: statMTime(target), Hash: op.Hash}
+		st.Files[rel] = FileEntry{Size: op.Size, MTime: statMTime(target), Hash: op.Hash, Mode: op.Mode}
 	case "del":
 		if locallyModified(target, st.Files[rel]) {
 			return nil // unpushed local edit survives until pushed
@@ -495,6 +506,21 @@ func (c *Client) rescanFolder(ctx context.Context, entry config.SyncEntry, st *F
 		}
 		live[rel] = true
 		if e, ok := st.Files[rel]; ok && e.Hash == r.Hash {
+			// Content agrees; reconcile a drifted permission mode (a receiver
+			// that landed the file before mode apply). Unpushed local chmods
+			// (index mode != disk mode) are left alone — the scanner pushes
+			// those and LWW decides.
+			if r.Mode > 0 && e.Mode > 0 && e.Mode != r.Mode {
+				target := filepath.Join(entry.LocalPath, filepath.FromSlash(rel))
+				if info, err := os.Lstat(target); err == nil && uint32(info.Mode().Perm()) == e.Mode {
+					if err := os.Chmod(target, os.FileMode(r.Mode)); err != nil {
+						log.Printf("hubsync: %s: mode reconcile failed: %v", r.Path, err)
+					} else {
+						e.Mode = r.Mode
+						st.Files[rel] = e
+					}
+				}
+			}
 			continue // index already agrees with the hub
 		}
 		todo = append(todo, dl{i: len(todo), rel: rel, hash: r.Hash, size: r.Size, mtime: r.MTime, mode: r.Mode,
@@ -523,7 +549,7 @@ func (c *Client) rescanFolder(ctx context.Context, entry config.SyncEntry, st *F
 				err := c.writeBlob(cctx, j.hash, j.size, j.mtime, j.mode, j.target)
 				switch {
 				case err == nil:
-					done <- res{j.i, FileEntry{Size: j.size, MTime: statMTime(j.target), Hash: j.hash}}
+					done <- res{j.i, FileEntry{Size: j.size, MTime: statMTime(j.target), Hash: j.hash, Mode: j.mode}}
 				case errors.Is(err, ErrBlobGone):
 					log.Printf("hubsync: %s: hub lost the blob, skipping", entry.Folder+"/"+j.rel)
 				case os.IsPermission(err):
