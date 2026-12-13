@@ -656,6 +656,51 @@ func countFiles(t *testing.T, root string) int {
 	return n
 }
 
+// A rescan tombstone must not destroy an unpushed local edit. The pull path
+// guards this (applyOneOp skips dels for locally-modified files); rescanFolder
+// must too, or a rescan racing another client's delete loses the edit.
+func TestRescanKeepsUnpushedEditAgainstTombstone(t *testing.T) {
+	srv, _ := newTestHub(t)
+	c1, local1 := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	x1 := filepath.Join(local1, "x.txt")
+	if err := os.WriteFile(x1, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Backdate so the in-progress guard doesn't skip the file on the first
+	// scan (same trick the other rescan tests use).
+	old := time.Now().Add(-time.Hour)
+	os.Chtimes(x1, old, old)
+	if err := c1.SyncFolder(context.Background(), c1.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	c2, local2 := setupClient(t, srv.URL, "c2", "tok2", "proj")
+	if err := c2.SyncFolder(context.Background(), c2.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	// c2 edits the file without pushing; c1 deletes its copy, so the next
+	// sync pushes a del that the hub accepts (head hash still matches).
+	x2 := filepath.Join(local2, "x.txt")
+	if err := os.WriteFile(x2, []byte("hello-edit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(x1); err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.SyncFolder(context.Background(), c1.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.rescanFolder(context.Background(), c2.cfg.Sync[0], c2.index.Folder("proj")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(x2)
+	if err != nil {
+		t.Fatalf("rescan tombstone destroyed the unpushed edit: %v", err)
+	}
+	if string(got) != "hello-edit" {
+		t.Errorf("c2 file = %q, want %q", got, "hello-edit")
+	}
+}
+
 // An unwritable local path (root-owned build trees) must not abort a rescan:
 // skip that file like the unreadable/hub-gone cases and keep the rest.
 func TestRescanSkipsUnwritableLocalPaths(t *testing.T) {

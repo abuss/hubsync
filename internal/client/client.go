@@ -460,6 +460,12 @@ func (c *Client) rescanFolder(ctx context.Context, entry config.SyncEntry, st *F
 		}
 		if r.Deleted {
 			target := filepath.Join(entry.LocalPath, filepath.FromSlash(rel))
+			if locallyModified(target, st.Files[rel]) {
+				// Unpushed local edit: same guard as the pull path — keep the
+				// file; the next scan re-pushes it and LWW resurrects the hub.
+				log.Printf("hubsync: %s: hub tombstoned but local edit unpushed, keeping", r.Path)
+				continue
+			}
 			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
 				if !os.IsPermission(err) {
 					return err
