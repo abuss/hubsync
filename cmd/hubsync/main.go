@@ -31,6 +31,7 @@ const usage = `hubsync — hub-and-spoke bidirectional directory sync
 Usage:
   hubsync hub     -config hub.yaml
   hubsync client  -config client.yaml
+  hubsync reseed  -config client.yaml [-workers N]
   hubsync clients --hub URL --admin-token T
   hubsync sync    --hub URL --admin-token T <client-id>...
   hubsync pause   --hub URL --admin-token T <client-id>
