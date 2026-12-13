@@ -370,7 +370,7 @@ func (c *Client) applyOneOp(ctx context.Context, entry config.SyncEntry, st *Fol
 		if locallyModified(target, st.Files[rel]) {
 			return nil // unpushed local edit; the push phase sends it, LWW decides
 		}
-		if err := c.writeBlob(ctx, op.Hash, op.Size, op.MTime, target); err != nil {
+		if err := c.writeBlob(ctx, op.Hash, op.Size, op.MTime, op.Mode, target); err != nil {
 			return err
 		}
 		st.Files[rel] = FileEntry{Size: op.Size, MTime: statMTime(target), Hash: op.Hash}
@@ -405,9 +405,10 @@ func statMTime(path string) int64 {
 
 // writeBlob downloads a hub blob, verifies its sha256 while streaming, and
 // replaces target atomically (tmp → fsync → rename). When mtime > 0 the
-// sender's modification time is restored, so tools see consistent times on
-// every machine; 0 (older peers) means keep the local write time.
-func (c *Client) writeBlob(ctx context.Context, hash string, size, mtime int64, target string) error {
+// sender's modification time is restored and when mode > 0 the sender's
+// permission bits are applied, so scripts stay runnable and times stay
+// consistent on every machine; 0 (older peers) means keep the local values.
+func (c *Client) writeBlob(ctx context.Context, hash string, size, mtime int64, mode uint32, target string) error {
 	rc, err := c.http.GetBlob(ctx, hash)
 	if err != nil {
 		return err
@@ -444,6 +445,11 @@ func (c *Client) writeBlob(ctx context.Context, hash string, size, mtime int64, 
 			log.Printf("hubsync: %s: mtime restore failed: %v", target, err)
 		}
 	}
+	if mode > 0 {
+		if err := os.Chmod(target, os.FileMode(mode)); err != nil {
+			log.Printf("hubsync: %s: mode restore failed: %v", target, err)
+		}
+	}
 	return nil
 }
 
@@ -461,6 +467,7 @@ func (c *Client) rescanFolder(ctx context.Context, entry config.SyncEntry, st *F
 		hash   string
 		size   int64
 		mtime  int64
+		mode   uint32
 		target string
 	}
 	var todo []dl
@@ -490,7 +497,7 @@ func (c *Client) rescanFolder(ctx context.Context, entry config.SyncEntry, st *F
 		if e, ok := st.Files[rel]; ok && e.Hash == r.Hash {
 			continue // index already agrees with the hub
 		}
-		todo = append(todo, dl{i: len(todo), rel: rel, hash: r.Hash, size: r.Size, mtime: r.MTime,
+		todo = append(todo, dl{i: len(todo), rel: rel, hash: r.Hash, size: r.Size, mtime: r.MTime, mode: r.Mode,
 			target: filepath.Join(entry.LocalPath, filepath.FromSlash(rel))})
 	}
 	// Downloads run on a small pool: per-file round trips dominate the wall
@@ -513,7 +520,7 @@ func (c *Client) rescanFolder(ctx context.Context, entry config.SyncEntry, st *F
 		go func() {
 			defer wg.Done()
 			for j := range jobs {
-				err := c.writeBlob(cctx, j.hash, j.size, j.mtime, j.target)
+				err := c.writeBlob(cctx, j.hash, j.size, j.mtime, j.mode, j.target)
 				switch {
 				case err == nil:
 					done <- res{j.i, FileEntry{Size: j.size, MTime: statMTime(j.target), Hash: j.hash}}

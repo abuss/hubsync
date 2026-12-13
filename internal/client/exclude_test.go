@@ -22,6 +22,11 @@ func TestExcludeMatch(t *testing.T) {
 		{"src/*.tmp", "src/a.tmp", true},
 		{"src/*.tmp", "src/sub/a.tmp", false}, // * does not cross /
 		{"src/*.tmp", "other/a.tmp", false},
+		// Multi-segment dir patterns prefix-match from the path start.
+		{"kodos-merge-2/vm/mnt/", "kodos-merge-2/vm/mnt/proc/770/net/route", true},
+		{"kodos-merge-2/vm/mnt/", "kodos-merge-2/vm/mntx/a", false}, // boundary: mnt != mntx
+		{"kodos-merge-2/vm/mnt/", "kodos-merge-2/vm/other", false},
+		{"kodos-merge-2/vm/mnt/", "nested/kodos-merge-2/vm/mnt/a", false}, // anchored at start
 	}
 	for _, c := range cases {
 		ex := NewExclude([]string{c.pattern})

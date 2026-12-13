@@ -691,6 +691,51 @@ func TestSyncPreservesFileMTime(t *testing.T) {
 	}
 }
 
+// Permission bits must survive sync too: a 0755 script pushed from one
+// machine must stay executable on the others (mode rides in every FileOp;
+// the receiver applies it with Chmod on both delivery paths).
+func TestSyncPreservesExecBit(t *testing.T) {
+	srv, _ := newTestHub(t)
+	c1, local1 := setupClient(t, srv.URL, "c1", "tok1", "proj")
+	x1 := filepath.Join(local1, "run.sh")
+	if err := os.WriteFile(x1, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(x1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mt := time.Now().Add(-time.Hour).Unix()
+	os.Chtimes(x1, time.Unix(mt, 0), time.Unix(mt, 0))
+	if err := c1.SyncFolder(context.Background(), c1.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	// Ops path: c2 pulls the put.
+	c2, local2 := setupClient(t, srv.URL, "c2", "tok2", "proj")
+	if err := c2.SyncFolder(context.Background(), c2.cfg.Sync[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := modeOf(t, filepath.Join(local2, "run.sh")); got != 0o755 {
+		t.Errorf("c2 mode = %o, want 755", got)
+	}
+	// Manifest path: cA rescans from an empty index.
+	c3, local3 := setupClient(t, srv.URL, "cA", "tokA", "proj")
+	if err := c3.rescanFolder(context.Background(), c3.cfg.Sync[0], c3.index.Folder("proj")); err != nil {
+		t.Fatal(err)
+	}
+	if got := modeOf(t, filepath.Join(local3, "run.sh")); got != 0o755 {
+		t.Errorf("c3 mode = %o, want 755", got)
+	}
+}
+
+func modeOf(t *testing.T, p string) os.FileMode {
+	t.Helper()
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatalf("stat %s: %v", p, err)
+	}
+	return info.Mode().Perm()
+}
+
 func mtimeOf(t *testing.T, p string) int64 {
 	t.Helper()
 	info, err := os.Stat(p)
