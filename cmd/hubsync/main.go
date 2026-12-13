@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/signal"
@@ -59,6 +60,8 @@ func main() {
 		err = runCommandCmd(args, "resume")
 	case "log":
 		err = runLogCmd(args)
+	case "reseed":
+		err = runReseedCmd(args)
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 		return
@@ -154,6 +157,41 @@ func runClientSub(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return c.Run(ctx)
+}
+
+// runReseedCmd re-uploads blobs the hub lost: it reads the client index and
+// PUTs local copies of every indexed hash the hub reports missing.
+func runReseedCmd(args []string) error {
+	fs := flag.NewFlagSet("reseed", flag.ContinueOnError)
+	configPath := fs.String("config", "", "client config file")
+	workers := fs.Int("workers", 8, "parallel blob uploads")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *configPath == "" {
+		return fmt.Errorf("-config is required")
+	}
+	cfg, err := config.LoadClient(*configPath)
+	if err != nil {
+		return err
+	}
+	indexPath := filepath.Join(config.ExpandHome(cfg.DataDir), "index.json")
+	index, err := client.LoadIndex(indexPath)
+	if err != nil {
+		return err
+	}
+	hc := client.NewHTTPClient(cfg.Hub, cfg.ClientID, cfg.Token)
+	roots := make(map[string]string, len(cfg.Sync))
+	for _, e := range cfg.Sync {
+		roots[e.Folder] = e.LocalPath
+	}
+	rep, err := client.Reseed(context.Background(), hc, index, roots, *workers, log.Printf)
+	if err != nil {
+		return err
+	}
+	log.Printf("reseed done: %d hashes checked, %d missing, %d uploaded (%.1f GB), %d failed",
+		rep.Entries, rep.Missing, rep.Uploaded, float64(rep.Bytes)/(1<<30), rep.Failed)
+	return nil
 }
 
 // adminFlags parses the shared --hub/--admin-token flags plus positionals.
